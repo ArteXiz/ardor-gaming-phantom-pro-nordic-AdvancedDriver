@@ -1,0 +1,38 @@
+# Build directories
+build/
+out/
+native-build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.sln
+*.vcxproj*
+*.filters
+*.user
+x64/
+Release/
+Debug/
+
+# Compiled binaries and debug symbols
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+*.tlog
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+
+# Personal backups and temporary files
+*.bin
+*.bak
+*.log
+*.tmp
+Thumbs.db
+.DS_Store

@@ -1,0 +1,59 @@
+#include <winver.h>
+#include "build_number.h"
+
+1 ICON "icons/app.ico"
+1 RCDATA "icons/nav_sensor.png"
+2 RCDATA "icons/nav_buttons.png"
+3 RCDATA "icons/nav_lighting.png"
+4 RCDATA "icons/nav_system.png"
+5 RCDATA "icons/polling.png"
+6 RCDATA "icons/lod.png"
+7 RCDATA "icons/motion_sync.png"
+8 RCDATA "icons/angle_snap.png"
+9 RCDATA "icons/ripple.png"
+10 RCDATA "icons/sensor_mode.png"
+11 RCDATA "icons/debounce.png"
+12 RCDATA "icons/led_color.png"
+13 RCDATA "icons/led_brightness.png"
+14 RCDATA "icons/led_sleep.png"
+15 RCDATA "icons/peak.png"
+16 RCDATA "icons/tray.png"
+17 RCDATA "icons/autostart.png"
+18 RCDATA "icons/backup.png"
+19 RCDATA "icons/folder.png"
+20 RCDATA "icons/shortcut.png"
+21 RCDATA "icons/refresh.png"
+22 RCDATA "icons/trash.png"
+23 RCDATA "icons/led_speed.png"
+24 RCDATA "icons/dpi_indicator.png"
+25 RCDATA "icons/dpi_colors.png"
+26 RCDATA "icons/led_move_off.png"
+27 RCDATA "icons/angle_snap2.png"
+28 RCDATA "icons/reset.png"
+29 RCDATA "icons/app_logo.png"
+
+1 VERSIONINFO
+ FILEVERSION 0,0,0,ARDOR_BUILD_NUMBER
+ PRODUCTVERSION 0,0,0,ARDOR_BUILD_NUMBER
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Ardor Phantom Pro Nordic"
+            VALUE "InternalName", "ArdorPhantomPro"
+            VALUE "FileVersion", ARDOR_BUILD_LABEL
+            VALUE "ProductName", "Ardor Phantom Pro Nordic"
+            VALUE "ProductVersion", ARDOR_BUILD_LABEL
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
