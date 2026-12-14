@@ -291,12 +291,15 @@ std::wstring removableInstallDir(const std::wstring& exePath, const std::wstring
     if (!finalPath.starts_with(L"\\\\?\\")) return {};
     const auto normalized = finalPath.starts_with(L"\\\\?\\UNC\\")
         ? L"\\\\" + std::wstring(finalPath.substr(8)) : std::wstring(finalPath.substr(4));
-    if (!pathsEqual(dir, normalized)) return {};
+    wchar_t longBuf[MAX_PATH]{};
+    const DWORD longLen = GetLongPathNameW(dir.c_str(), longBuf, MAX_PATH);
+    const std::wstring longDir = (longLen && longLen < MAX_PATH) ? std::wstring(longBuf, longLen) : dir;
+    if (!pathsEqual(longDir, normalized)) return {};
 
     const auto windows = knownFolder(FOLDERID_Windows);
-    if (windows.empty() || pathsEqual(dir, windows) ||
-        (dir.size() > windows.size() && dir[windows.size()] == L'\\' &&
-         CompareStringOrdinal(dir.c_str(), static_cast<int>(windows.size()),
+    if (windows.empty() || pathsEqual(longDir, windows) ||
+        (longDir.size() > windows.size() && longDir[windows.size()] == L'\\' &&
+         CompareStringOrdinal(longDir.c_str(), static_cast<int>(windows.size()),
                               windows.c_str(), static_cast<int>(windows.size()), TRUE) == CSTR_EQUAL))
         return {};
     const KNOWNFOLDERID* const protectedFolders[] = {
@@ -305,8 +308,8 @@ std::wstring removableInstallDir(const std::wstring& exePath, const std::wstring
         &FOLDERID_ProgramFilesX86, &FOLDERID_LocalAppData, &FOLDERID_RoamingAppData
     };
     for (const auto* folder : protectedFolders)
-        if (pathsEqual(dir, knownFolder(*folder))) return {};
-    return dir;
+        if (pathsEqual(longDir, knownFolder(*folder))) return {};
+    return longDir;
 }
 
 DWORD startFileCleanup(const std::wstring& exePath, const std::wstring& dir, DWORD flags,
@@ -735,7 +738,10 @@ bool testUninstall(PCWSTR tempDir) {
     wchar_t temporary[MAX_PATH]{};
     if (!GetTempFileNameW(tempDir, L"apn", 0, temporary) || !DeleteFileW(temporary) ||
         !CreateDirectoryW(temporary, nullptr)) return false;
-    const std::wstring dir(temporary);
+    wchar_t longTemp[MAX_PATH]{};
+    const DWORD longTempLen = GetLongPathNameW(temporary, longTemp, MAX_PATH);
+    const std::wstring dir = (longTempLen && longTempLen < MAX_PATH)
+        ? std::wstring(longTemp, longTempLen) : std::wstring(temporary);
     const auto exe = joinPath(dir, L"Driver & 100% !.exe");
     const auto neighbor = joinPath(dir, L"keep.txt");
     const auto createFile = [](const std::wstring& path) {
