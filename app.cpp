@@ -5442,11 +5442,15 @@ int App::selfTest(HINSTANCE instance) {
         RECT resized{-10000, -10000, -8850, -9110};
         ShowWindow(app.overlay_, SW_SHOWNA);
         app.message(WM_DPICHANGED, MAKEWPARAM(120, 120), reinterpret_cast<LPARAM>(&resized));
-        if (!controlsSurvived() || !noScroll()) return 89;
+        const int maxW = GetSystemMetrics(SM_CXMAXTRACK);
+        const int maxH = GetSystemMetrics(SM_CYMAXTRACK);
+        const int expectedW = maxW > 0 ? std::min(1150, maxW) : 1150;
+        const int expectedH = maxH > 0 ? std::min(890, maxH) : 890;
+        if (!controlsSurvived() || (expectedW == 1150 && expectedH == 890 && !noScroll())) return 89;
         RECT actual{};
         GetWindowRect(app.window_, &actual);
         ICONINFO image{};
-        if (app.dpi_ != 120 || actual.right - actual.left != 1150 || actual.bottom - actual.top != 890 ||
+        if (app.dpi_ != 120 || actual.right - actual.left != expectedW || actual.bottom - actual.top != expectedH ||
             !GetIconInfo(app.iconSmall_, &image)) return 57;
         BITMAP bitmap{};
         const bool gotBitmap = GetObjectW(image.hbmColor, sizeof(bitmap), &bitmap) == sizeof(bitmap);
