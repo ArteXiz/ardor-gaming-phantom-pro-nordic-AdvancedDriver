@@ -19,7 +19,7 @@ struct LaunchArgs {
 
 struct InstallOptions {
     std::wstring targetDir;
-    bool autoStart{true};
+    bool autoStart{};
     bool startMenuShortcut{true};
     bool keepCurrentLocation{};
 };

@@ -85,6 +85,7 @@ struct Job {
     Operation operation{};
     int address{}, value{};
     wchar_t path[MAX_PATH]{};
+    bool loadMacros{true}, macrosReady{};
     bool forceFullRead{}, followActiveStage{true};
     bool online{}, charging{}, hasImage{}, successful{}, possiblyChanged{};
     bool statusChecked{}, statusKnown{}, fullImage{};
@@ -119,7 +120,10 @@ private:
     bool writeVerified(int address, const Byte* data, int length);
     bool writeRawVerified(int address, const Byte* data, int length);
     bool writePair(int address, int value);
-    bool readExtraState();
+    void readExtraState();
+    bool readSlot(int index, MacroSlot& slot);
+    bool loadMacroBank();
+    bool macrosReady_{};
     bool applyBatch(const Job& job);
     bool restoreImage(const Image& current, const Image& backup);
     bool fail(const wchar_t* message, DWORD code = 0);

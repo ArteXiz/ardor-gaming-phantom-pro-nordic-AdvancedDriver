@@ -1,6 +1,7 @@
 #pragma once
 
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,7 +19,13 @@ public:
         while (*value && next_ < limit_) *next_++ = *value++;
     }
 
-    void append(std::uint64_t value) {
+    void append(wchar_t value) {
+        if (next_ < limit_) *next_++ = value;
+    }
+
+    template <std::integral Integer>
+    void append(Integer value) {
+        static_assert(sizeof(Integer) <= sizeof(std::uint64_t));
         char digits[20];
         const auto result = std::to_chars(digits, digits + sizeof(digits), value);
         for (auto digit = digits; digit != result.ptr && next_ < limit_; ++digit)

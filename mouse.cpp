@@ -120,7 +120,24 @@ bool flag(const Image& image, int address, bool fallback = false) {
     return pair(image, address, fallback ? 1 : 0, 0, 255) != 0;
 }
 
+bool allowedValue(int address, int value);
+
+int invalidButton(const Image& image) {
+    for (int i = 0; i < buttonCount; ++i) {
+        const auto rec = image.data() + buttonTable + 4 * i;
+        if (std::all_of(rec, rec + 4, [](Byte b) { return b == 0xFF; })) continue;
+        if (checksum(rec, 4) || (rec[0] == keyTypeMacro && (rec[1] >= macroSlots || !rec[2]))) return i + 1;
+    }
+    return 0;
+}
+
 bool validBackup(const Image& image) {
+    if (invalidButton(image) || image[dpiEnableAddr] > 1 || image[ledEnableAddr] > 1 ||
+        image[dpiEffectAddr] > 2 || image[ledBarAddr] >= ledModeCount ||
+        image[ledBarAddr + 4] > 9 || image[ledBarAddr + 5] > 9) return false;
+    for (int address : {polling, lod, debounce, motion, lightsDormancy, angle, ripple,
+                        ledOffMoving, peakEnable, peakTimer, sensor})
+        if (!allowedValue(address, image[address])) return false;
     const int count = pair(image, stageCount, 0, 1, slots);
     if (count == 0 || pair(image, activeStage, -1, 0, count - 1) < 0 ||
         checksum(image.data() + ledBarAddr, 7) != 0)
@@ -178,7 +195,9 @@ bool decodeMacroSlot(const Byte* buf, MacroSlot& out) {
     out = MacroSlot{};
     const int nameLen = buf[0] <= maxMacroNameLen ? buf[0] : 0;
     const int cnt = buf[macroCountOffset];
-    if (buf[0] == 0xFF && cnt == 0xFF) return true;
+    if (buf[0] == 0xFF && cnt == 0xFF)
+        return std::all_of(buf, buf + macroHeaderSize, [](Byte b) { return b == 0xFF; });
+    if (buf[0] > maxMacroNameLen) return false;
     if (cnt == 1 || cnt > maxMacroEvents) return false;
     if (checksum(buf + macroCountOffset, static_cast<size_t>(macroRecordSize(cnt) - macroCountOffset)) != 0)
         return false;
@@ -713,7 +732,7 @@ bool Device::writeRawVerified(int address, const Byte* data, int length) {
     return fail(message);
 }
 
-bool Device::readExtraState() {
+void Device::readExtraState() {
     Byte buf[flashPayloadSize]{};
     cachedLongRangeSupported_ = exchange(getLongRangeCommand, 0, buf, 0);
     if (cachedLongRangeSupported_) {
@@ -729,30 +748,28 @@ bool Device::readExtraState() {
         error_[0] = L'\0';
     }
 
-    constexpr int firstRead = 4 * flashPayloadSize;
-    for (int i = 0; i < macroSlots; ++i) {
-        std::array<Byte, macroStride> raw{};
-        const int base = macroBaseAddr + i * macroStride;
-        // Keep the 10-byte addressing sequence across the record header and events.
-        if (!readRaw(base, raw.data(), firstRead)) {
-            error_[0] = L'\0';
-            cachedMacros_[i] = MacroSlot{};
-            continue;
-        }
-        const int cnt = raw[macroCountOffset];
-        if (cnt >= 2 && cnt <= maxMacroEvents) {
-            const int need = macroRecordSize(cnt);
-            if (!readRaw(base + firstRead, raw.data() + firstRead, need - firstRead)) {
-                error_[0] = L'\0';
-                cachedMacros_[i] = MacroSlot{};
-                continue;
-            }
-        }
-        MacroSlot slot{};
-        if (decodeMacroSlot(raw.data(), slot)) cachedMacros_[i] = slot;
-        else cachedMacros_[i] = MacroSlot{};
-    }
     hasExtraCache_ = true;
+}
+
+bool Device::readSlot(int index, MacroSlot& slot) {
+    constexpr int firstRead = 4 * flashPayloadSize;
+    std::array<Byte, macroStride> raw{};
+    const int base = macroBaseAddr + index * macroStride;
+    if (!readRaw(base, raw.data(), firstRead)) return false;
+    const int count = raw[macroCountOffset];
+    if (count >= 2 && count <= maxMacroEvents &&
+        !readRaw(base + firstRead, raw.data() + firstRead, macroRecordSize(count) - firstRead)) return false;
+    return decodeMacroSlot(raw.data(), slot) || fail(L"Повреждён макрос. Повторите чтение.");
+}
+
+bool Device::loadMacroBank() {
+    // Publish only a complete snapshot. A failed read never frees a slot.
+    decltype(cachedMacros_) bank{};
+    macrosReady_ = false;
+    for (int i = 0; i < macroSlots; ++i)
+        if (!readSlot(i, bank[i])) return false;
+    cachedMacros_ = bank;
+    macrosReady_ = true;
     return true;
 }
 
@@ -814,10 +831,35 @@ bool Device::applyBatch(const Job& job) {
     current.longRangeSupported = cachedLongRangeSupported_;
     current.dongleLedSupported = cachedDongleLedSupported_;
     current.macros = cachedMacros_;
+    // Recheck touched records before the first write, including both sides of a swap.
+    for (int i = 0; i < macroSlots; ++i) {
+        if (draft.macros[i] == job.baseSettings.macros[i]) continue;
+        MacroSlot actual{};
+        if (!readSlot(i, actual)) return false;
+        if (actual != job.baseSettings.macros[i] && actual != draft.macros[i])
+            return fail(L"Макрос изменён на устройстве. Обновите данные и проверьте изменения.");
+        current.macros[i] = actual;
+    }
+    for (int i = 0; i < buttonCount; ++i) {
+        const auto& binding = draft.buttons[i];
+        if (binding == job.baseSettings.buttons[i]) continue;
+        if (binding.type == keyTypeMacro) {
+            if (binding.param1 >= macroSlots || !draft.macros[binding.param1].present)
+                return fail(L"Макрос для этой кнопки не найден.");
+            if (draft.macros[binding.param1] == job.baseSettings.macros[binding.param1]) {
+                MacroSlot actual{};
+                if (!readSlot(binding.param1, actual) || actual != draft.macros[binding.param1])
+                    return fail(L"Макрос изменён. Обновите данные перед назначением кнопки.");
+            }
+        }
+        if (current.buttons[i] != job.baseSettings.buttons[i] && current.buttons[i] != draft.buttons[i])
+            return fail(L"Назначение кнопки изменилось. Обновите данные.");
+    }
+    cachedMacros_ = current.macros;
     const Settings next = rebaseChanges(job.baseSettings, draft, current, job.stageSources, job.followActiveStage);
     if (next == current) return true;
     if (next.longRangeMode != current.longRangeMode && !current.longRangeSupported)
-        return fail(L"Режим дальней связи недоступен");
+        return fail(L"Увеличенная дальность связи недоступна");
     if (next.dongleLedMode != current.dongleLedMode &&
         (!current.dongleLedSupported || next.dongleLedMode < dongleLedConnHz ||
          next.dongleLedMode > dongleLedLowOnly))
@@ -932,6 +974,9 @@ bool Device::applyBatch(const Job& job) {
         Byte payload[flashPayloadSize]{};
         payload[0] = next.longRangeMode ? 1 : 0;
         if (!exchange(setLongRangeCommand, 0, payload, flashPayloadSize)) return false;
+        Byte confirm[flashPayloadSize]{};
+        if (!exchange(getLongRangeCommand, 0, confirm, 0) || confirm[0] != payload[0])
+            return fail(L"Ресивер не подтвердил изменение режима.");
         cachedLongRange_ = next.longRangeMode;
     }
     if (next.dongleLedMode != current.dongleLedMode) {
@@ -939,6 +984,10 @@ bool Device::applyBatch(const Job& job) {
         payload[0] = static_cast<Byte>(next.dongleLedMode);
         std::copy(cachedDongleLedColors_.begin(), cachedDongleLedColors_.end(), payload + 1);
         if (!exchange(setDongleLedCommand, 0, payload, flashPayloadSize)) return false;
+        Byte confirm[flashPayloadSize]{};
+        if (!exchange(getDongleLedCommand, 0, confirm, 0) ||
+            !std::equal(std::begin(payload), std::end(payload), confirm))
+            return fail(L"Ресивер не подтвердил изменение режима.");
         cachedDongleLedMode_ = next.dongleLedMode;
     }
     if (next.count < current.count) {
@@ -967,6 +1016,7 @@ void Device::run(Job& job) {
     writeStarted_ = false;
     job.online = job.charging = job.hasImage = job.successful = job.possiblyChanged = false;
     job.statusChecked = job.statusKnown = job.fullImage = false;
+    job.hasSettings = job.macrosReady = false;
     job.percent = -1;
     job.error[0] = L'\0';
     if (readOnly_ && (job.operation == Operation::factoryReset || job.operation == Operation::applyBatch)) {
@@ -979,6 +1029,10 @@ void Device::run(Job& job) {
     if (job.operation == Operation::restore) {
         if (!loadBackup(job.path, backup)) {
             wcscpy_s(job.error, L"Не удалось прочитать резервную копию. Требуется файл на 192 байта.");
+            return;
+        }
+        if (const int button = invalidButton(backup)) {
+            text::write(job.error, L"Повреждена запись кнопки № ", button, L". Импорт отменён.");
             return;
         }
         if (!validBackup(backup)) {
@@ -1036,6 +1090,12 @@ void Device::run(Job& job) {
             break;
         case Operation::restore:
             if (!read(0, job.image.data(), imageSize)) return false;
+            for (const auto& binding : decode(backup).buttons) {
+                if (binding.type != keyTypeMacro) continue;
+                MacroSlot slot{};
+                if (!readSlot(binding.param1, slot) || !slot.present)
+                    return fail(L"Макрос из резервной копии отсутствует или не читается. Импорт отменён.");
+            }
             if (!restoreImage(job.image, backup)) return false;
             needFullRead = true;
             break;
@@ -1080,6 +1140,10 @@ void Device::run(Job& job) {
         job.settings.dongleLedColors = cachedDongleLedColors_;
         job.settings.longRangeSupported = cachedLongRangeSupported_;
         job.settings.dongleLedSupported = cachedDongleLedSupported_;
+        if (job.operation == Operation::refresh || job.operation == Operation::restore ||
+            job.operation == Operation::factoryReset || job.forceFullRead) macrosReady_ = false;
+        if (job.loadMacros && !macrosReady_) loadMacroBank();
+        job.macrosReady = macrosReady_;
         job.settings.macros = cachedMacros_;
         job.hasSettings = true;
         if (job.operation == Operation::restore && job.image != backup)
@@ -1091,13 +1155,47 @@ void Device::run(Job& job) {
 
     job.successful = process();
     job.possiblyChanged = !job.successful && writeStarted_;
-    if (!job.successful || !job.online) { hasCache_ = false; hasExtraCache_ = false; }
+    if (!job.successful || !job.online) { hasCache_ = false; hasExtraCache_ = false; macrosReady_ = false; }
     if (event_) { CloseHandle(event_); event_ = nullptr; }
     if (hid_ != INVALID_HANDLE_VALUE) { CloseHandle(hid_); hid_ = INVALID_HANDLE_VALUE; }
     if (!job.successful) wcscpy_s(job.error, error_);
 }
 
 int selfTest() {
+    {
+        Device test(true);
+        Job read{Operation::refresh};
+        read.loadMacros = false;
+        test.run(read);
+        if (!read.successful || read.macrosReady) return 151;
+        auto corrupt = read.image;
+        corrupt[buttonTable + 3] ^= 1;
+        if (validBackup(corrupt)) return 152;
+        test.simulatedMacros_[macroCountOffset] = 1;
+        read.loadMacros = true;
+        test.run(read);
+        if (!read.successful || read.macrosReady) return 153;
+        Job edit{Operation::applyBatch};
+        edit.targetSettings = edit.baseSettings = read.settings;
+        edit.targetSettings.macros[0].present = true;
+        strcpy_s(edit.targetSettings.macros[0].name, "new");
+        test.run(edit);
+        if (edit.successful || test.demoWrites_) return 154;
+        MacroSlot old = edit.targetSettings.macros[0];
+        strcpy_s(old.name, "old");
+        std::array<Byte, macroStride> data{};
+        encodeMacroSlot(old, data);
+        std::copy(data.begin(), data.end(), test.simulatedMacros_.begin());
+        test.run(edit);
+        if (edit.successful || test.demoWrites_) return 155;
+        test.run(read);
+        if (!read.macrosReady || read.settings.macros[0] != old) return 162;
+        test.demoFailedCommand_ = getLongRangeCommand;
+        edit.baseSettings = edit.targetSettings = read.settings;
+        edit.targetSettings.longRangeMode = !read.settings.longRangeMode;
+        test.run(edit);
+        if (edit.successful || !edit.possiblyChanged) return 163;
+    }
     const std::array<Byte, flashPayloadSize> macroPrefix{
         1, 'A', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
     };

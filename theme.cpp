@@ -53,7 +53,7 @@ void addRoundRectCornersPath(Gdiplus::GraphicsPath& path, float x, float y, floa
     path.CloseFigure();
 }
 
-constexpr size_t kMaxIconRes = 32;
+constexpr size_t kMaxIconRes = 33;
 struct CachedIcon {
     Gdiplus::Bitmap* bitmap{};
     IStream* source{};
@@ -189,7 +189,7 @@ DoubleBuffer::Surface::~Surface() {
     if (dc) DeleteDC(dc);
 }
 
-DoubleBuffer::DoubleBuffer(HDC target, const RECT& bounds) : target_(target), bounds_(bounds) {
+DoubleBuffer::DoubleBuffer(HDC target, const RECT& bounds, bool temporary) : target_(target), bounds_(bounds) {
     RECT clip{};
     const int clipType = GetClipBox(target, &clip);
     if (clipType == ERROR || clipType == NULLREGION || !IntersectRect(&dirty_, &bounds, &clip)) return;
@@ -198,7 +198,7 @@ DoubleBuffer::DoubleBuffer(HDC target, const RECT& bounds) : target_(target), bo
     // Keep controls and full-page paints on separate surfaces so a slider drag never resizes the page DIB.
     static thread_local std::array<Surface, 2> pool{};
     auto& reusable = pool[height <= 128 ? 0 : 1];
-    auto& picked = reusable.inUse ? fallback_ : reusable;
+    auto& picked = temporary || reusable.inUse ? fallback_ : reusable;
     if (!picked.reserve(width, height)) return;
     savedDc_ = SaveDC(picked.dc);
     if (!savedDc_) return;
@@ -512,6 +512,22 @@ void fillCapsuleA(HDC dc, float left, float top, float width, float height, Colo
     addRoundRectCornersPath(path, left, top, width, height, radius, radius, radius, radius);
     Gdiplus::SolidBrush brush(toGdip(fill));
     g.FillPath(&brush, &path);
+}
+
+bool drawImageRegionA(HDC dc, int resId, RECT source, RECT destination) {
+    auto* image = getIconBitmap(resId);
+    if (!image || IsRectEmpty(&source) || IsRectEmpty(&destination) ||
+        source.left < 0 || source.top < 0 || source.right > static_cast<LONG>(image->GetWidth()) ||
+        source.bottom > static_cast<LONG>(image->GetHeight())) return false;
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::ImageAttributes edges;
+    edges.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    const Gdiplus::Rect target(destination.left, destination.top, destination.right - destination.left,
+                               destination.bottom - destination.top);
+    return graphics.DrawImage(image, target, source.left, source.top, source.right - source.left,
+                              source.bottom - source.top, Gdiplus::UnitPixel, &edges) == Gdiplus::Ok;
 }
 
 void drawIconResA(HDC dc, int resId, const RECT& rect, float sizePx, ColorA tint, float angleDeg) {

@@ -25,8 +25,17 @@ jobs:
       - name: Build Release
         run: cmake --build build --config Release
 
-      - name: Run self-test
-        run: .\build\Release\ArdorPhantomPro.exe --self-test
+      - name: Build full offline tests
+        run: |
+          cmake -S . -B tests -A x64 -DARDOR_FULL_TESTS=ON
+          cmake --build tests --config Release
+
+      - name: Check distribution and run full tests
+        run: |
+          foreach ($dir in 'build', 'tests') {
+            $test = Start-Process ".\$dir\Release\ArdorPhantomPro.exe" -ArgumentList '--self-test' -PassThru -Wait
+            if ($test.ExitCode -ne 0) { throw "$dir failed with exit code $($test.ExitCode)" }
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

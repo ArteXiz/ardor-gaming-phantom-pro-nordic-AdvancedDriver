@@ -1,9 +1,11 @@
 #include "anim.hpp"
 #include "build_number.h"
+#include "guide.h"
 #include "install.hpp"
 #include "mouse.hpp"
 #include "text_buffer.hpp"
 #include "theme.hpp"
+#include "updates.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,12 +36,14 @@ constexpr wchar_t instanceProperty[] = L"ArdorPhantomPro.Interactive";
 constexpr wchar_t demoProperty[] = L"ArdorPhantomPro.Demo";
 constexpr wchar_t settingsKey[] = L"Software\\ArdorPhantomPro";
 constexpr wchar_t trayPreference[] = L"MinimizeToTray";
-constexpr UINT_PTR batteryTimer = 1, animTimer = 2, trayRetryTimer = 3;
+constexpr UINT_PTR batteryTimer = 1, animTimer = 2, trayRetryTimer = 3, releaseTimer = 4;
 constexpr UINT workComplete = WM_APP + 1, trayMessage = WM_APP + 2, activateInstance = WM_APP + 3;
 constexpr UINT exitForUpdate = WM_APP + 4;
 constexpr UINT onlinePollMs = 20000, reconnectPollMs = 5000;
 constexpr int trayDebouncePresets[] = {0, 2, 8, 12};
 
+constexpr PCWSTR rangeTip = L"Увеличивает дальность связи с ресивером и устойчивость к помехам. "
+                            L"Мышь быстрее расходует заряд.";
 constexpr PCWSTR kFontDisplay = L"Segoe UI Variable Display";
 constexpr PCWSTR kFontText = L"Segoe UI Variable Text";
 constexpr PCWSTR kFontIcons = L"Segoe Fluent Icons";
@@ -52,9 +56,9 @@ enum Control {
     cancelChangesId, applyChangesId,
     longRangeId,
     macroNewId, macroDelId, macroRecId, macroAddLmbId, macroAddRmbId, macroDelStepId, macroClearStepsId,
-    macroListId, macroStepsListId, macroNameId, macroBtnComboId, macroRepeatComboId, macroRepeatCountId,
-    macroDelayMsId,
+    macroListId, macroStepsListId, macroNameId, macroBtnComboId, macroRepeatComboId,
     pollSegId = 150,     // 150..155 (6 polling rates)
+    macroRepeatCountId = 156, macroDelayMsId,
     lodSegId = 160,      // 160..161 (1 mm, 2 mm)
     sensorSegId = 165,   // 165..166 (LP, HP)
     ledModeSegId = 170,  // 170..176 (7 LED modes)
@@ -67,6 +71,8 @@ enum Control {
     radioId = 220,       // 220..227
     editId = 230,        // 230..237
     removeId = 240,      // 240..247
+    lowBatteryId = 250, updatesId, githubId, starId, starMenuId, upgradeId, deferId,
+    rateTrayId = 260,
     navigationId = 300   // 300..304
 };
 
@@ -78,7 +84,7 @@ enum WidgetStyle : UINT_PTR {
 
 enum IconRes {
     iconNavSensor = 1, iconNavButtons, iconNavLighting, iconNavSystem,
-    iconPolling, iconLod, iconMotionSync, iconAngleSnap, iconRipple, iconSensorMode,
+    iconPolling, iconLod, iconMotionSync, iconRipple = 9, iconSensorMode,
     iconDebounce, iconLedColor, iconLedBrightness, iconLedSleep,
     iconPeak, iconTray, iconAutoStart, iconBackup, iconFolder, iconShortcut,
     iconRefresh, iconTrash, iconLedSpeed = 23, iconDpiIndicator = 24,
@@ -216,7 +222,8 @@ bool vkToHidUsage(UINT vk, mouse::Byte& outType, mouse::Byte& outCode) {
     }
 }
 
-void formatMacroKeyName(const mouse::MacroEvent& ev, wchar_t* out, size_t cap) {
+template <size_t cap>
+void formatMacroKeyName(const mouse::MacroEvent& ev, wchar_t (&out)[cap]) {
     if (ev.type == mouse::macroActionMouse) {
         switch (ev.code) {
         case 0x01: wcscpy_s(out, cap, L"ЛКМ"); return;
@@ -224,7 +231,7 @@ void formatMacroKeyName(const mouse::MacroEvent& ev, wchar_t* out, size_t cap) {
         case 0x04: wcscpy_s(out, cap, L"СКМ"); return;
         case 0x08: wcscpy_s(out, cap, L"Боковая 1"); return;
         case 0x10: wcscpy_s(out, cap, L"Боковая 2"); return;
-        default: swprintf_s(out, cap, L"Мышь 0x%02X", ev.code); return;
+        default: text::write(out, L"Мышь 0x", text::HexByte{ev.code}); return;
         }
     }
     if (ev.type == mouse::macroActionModify) {
@@ -237,33 +244,33 @@ void formatMacroKeyName(const mouse::MacroEvent& ev, wchar_t* out, size_t cap) {
         case 0x20: wcscpy_s(out, cap, L"Правый Shift"); return;
         case 0x40: wcscpy_s(out, cap, L"Правый Alt"); return;
         case 0x80: wcscpy_s(out, cap, L"Правый Win"); return;
-        default: swprintf_s(out, cap, L"Mod 0x%02X", ev.code); return;
+        default: text::write(out, L"Mod 0x", text::HexByte{ev.code}); return;
         }
     }
     if (ev.neutral && ev.type == mouse::macroActionMove) {
-        swprintf_s(out, cap, L"Движение (%d, %d)", static_cast<int>(static_cast<int8_t>(ev.code)),
-                   static_cast<int>(static_cast<int8_t>(ev.codeHi)));
+        text::write(out, L"Движение (", static_cast<int8_t>(ev.code), L", ",
+                    static_cast<int8_t>(ev.codeHi), L")");
         return;
     }
     if (ev.type != mouse::macroActionKey) {
-        swprintf_s(out, cap, L"Код 0x%04X", ev.code | (ev.codeHi << 8));
+        text::write(out, L"Код 0x", text::HexByte{ev.codeHi}, text::HexByte{ev.code});
         return;
     }
     if (ev.code >= 0x04 && ev.code <= 0x1D) {
-        swprintf_s(out, cap, L"Клавиша %c", static_cast<wchar_t>(L'A' + (ev.code - 0x04)));
+        text::write(out, L"Клавиша ", static_cast<wchar_t>(L'A' + (ev.code - 0x04)));
         return;
     }
     if (ev.code >= 0x1E && ev.code <= 0x26) {
-        swprintf_s(out, cap, L"Клавиша %c", static_cast<wchar_t>(L'1' + (ev.code - 0x1E)));
+        text::write(out, L"Клавиша ", static_cast<wchar_t>(L'1' + (ev.code - 0x1E)));
         return;
     }
     if (ev.code == 0x27) { wcscpy_s(out, cap, L"Клавиша 0"); return; }
     if (ev.code >= 0x3A && ev.code <= 0x45) {
-        swprintf_s(out, cap, L"F%d", 1 + (ev.code - 0x3A));
+        text::write(out, L"F", 1 + (ev.code - 0x3A));
         return;
     }
     if (ev.code >= 0x59 && ev.code <= 0x61) {
-        swprintf_s(out, cap, L"Num %d", 1 + (ev.code - 0x59));
+        text::write(out, L"Num ", 1 + (ev.code - 0x59));
         return;
     }
     switch (ev.code) {
@@ -295,7 +302,7 @@ void formatMacroKeyName(const mouse::MacroEvent& ev, wchar_t* out, size_t cap) {
     case 0x51: wcscpy_s(out, cap, L"Вниз"); return;
     case 0x52: wcscpy_s(out, cap, L"Вверх"); return;
     case 0x62: wcscpy_s(out, cap, L"Num 0"); return;
-    default: swprintf_s(out, cap, L"Код 0x%02X", ev.code); return;
+    default: text::write(out, L"Код 0x", text::HexByte{ev.code}); return;
     }
 }
 
@@ -577,6 +584,9 @@ struct Page {
     RECT macroNameBoxRect{}, macroRepeatBoxRect{}, macroDelayBoxRect{};
     RECT macroLblBtnRect{}, macroLblRepRect{}, macroLblDelayRect{}, macroStepsHintRect{};
     int scroll{}, height{}, width{}, viewportHeight{};
+    int layoutWidth{}, layoutCount{};
+    UINT layoutDpi{};
+    bool layoutCorded{};
 };
 
 class App {
@@ -586,6 +596,7 @@ public:
           setupMode_(setupMode), startMinimized_(startMinimized), device_(demo) {}
     int run(int show);
     static int selfTest(HINSTANCE instance);
+    static int smokeTest(HINSTANCE instance);
 
 private:
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -613,6 +624,7 @@ private:
     HWND combo(HWND parent, int id);
     void skin(HWND window, WidgetStyle style);
     bool createPages();
+    bool ensurePages();
     void updateFonts();
     void layout(bool snapSegments = true);
     int layoutPage(Tab tab, int width, bool place);
@@ -659,7 +671,7 @@ private:
     void refreshTheme();
     void showDeviceSettings(bool preserveInput = false);
     bool hasPendingChanges() const { return draft_ != settings_; }
-    bool canEdit() const { return online_ && loaded_ && !setupMode_ && !foregroundBusy(); }
+    bool canEdit() const { return online_ && loaded_ && !setupMode_ && !exitPending_ && !foregroundBusy(); }
     void updateDraftActions();
     void updateActiveStage();
     void resetDraft();
@@ -676,7 +688,20 @@ private:
     bool pickColor(COLORREF initial, COLORREF& chosen);
     void setHoverHelp(PCWSTR text);
     void updateHoverHelp(HWND source, POINT point);
-    void readTrayPreference();
+    void readPreferences();
+    bool saveNumber(PCWSTR key, DWORD value) const;
+    void syncPreferences();
+    void changePreference(int id, bool enabled);
+    void trackOpening(bool visible);
+    void startUpdateCheck();
+    void receiveRelease(updates::Release release);
+    void layoutNotices(int bottom);
+    void openStarMenu();
+    void updateBatteryAlert();
+    void starChoice(bool done);
+    void deferRelease();
+    bool showUpgrade() const { return !release_.tag.empty() && release_.tag != dismissed_; }
+    bool showStar() const { return !starDone_ && opens_ >= 5 && !showUpgrade(); }
     void addTrayIcon();
     void initTooltips();
     void bindControlTip(HWND target, PCWSTR text);
@@ -745,7 +770,14 @@ private:
     RECT footerRect_{};
     Tab selected_{sensorTab};
     bool demo_{}, online_{}, loaded_{}, charging_{}, busy_{}, exitPending_{}, pollNeedsFullRead_{};
-    bool minimizeToTray_{true}, trayAdded_{}, trayVersion4_{}, syncing_{}, statusKnown_{};
+    HWND lowBattery_{}, updatesToggle_{}, github_{}, star_{}, starMenu_{}, upgrade_{}, defer_{};
+    bool lowAlert_{}, warned_{}, checkUpdates_{true}, checkStarted_{}, counted_{}, starDone_{};
+    DWORD opens_{};
+    std::wstring dismissed_;
+    updates::Release release_;
+    std::shared_ptr<updates::Check> check_;
+    ULONGLONG checkDeadline_{};
+    bool minimizeToTray_{}, trayAdded_{}, trayVersion4_{}, syncing_{}, statusKnown_{};
     int demoTheme_{-1}, percent_{-1};
     PCWSTR hoverHelp_{}, displayedHelp_{};
     COLORREF customColors_[16]{};
@@ -759,7 +791,8 @@ private:
     Job job_{};
     std::optional<Job> pending_;
     wchar_t notice_[384]{};
-    bool noticeError_{};
+    bool noticeError_{}, macroConflict_{}, macrosReady_{}, deferredPages_{};
+    bool dirtyMacros() const { return draft_.macros != settings_.macros || draft_.buttons != settings_.buttons; }
     NOTIFYICONDATAW tray_{};
 
     // Controls
@@ -993,6 +1026,8 @@ bool App::createPages() {
     peakTimerCombo_ = combo(page, peakTimerId);
     minimize_ = button(page, L"", minimizeId, BS_AUTOCHECKBOX);
     autostart_ = button(page, L"", autostartId, BS_AUTOCHECKBOX);
+    lowBattery_ = button(page, L"", lowBatteryId, BS_AUTOCHECKBOX);
+    updatesToggle_ = button(page, L"", updatesId, BS_AUTOCHECKBOX);
     backupButton_ = button(page, L"Экспорт…", backupId);
     restoreButton_ = button(page, L"Импорт…", restoreId);
     longRange_ = button(page, L"", longRangeId, BS_AUTOCHECKBOX);
@@ -1001,6 +1036,11 @@ bool App::createPages() {
                                   BS_CHECKBOX | BS_PUSHLIKE, segmentStyle);
     factoryReset_ = button(page, L"Сбросить…", factoryResetId);
     uninstall_ = button(page, L"Удалить…", uninstallId);
+    github_ = button(window_, L"Advanced Driver · Unofficial · " ARDOR_TAG L" — GitHub", githubId);
+    star_ = button(window_, L"Поддержать проект", starId);
+    starMenu_ = button(window_, L"Скрыть предложение о поддержке", starMenuId);
+    upgrade_ = button(window_, L"Обновить", upgradeId, BS_PUSHBUTTON, accentBtnStyle);
+    defer_ = button(window_, L"Позже", deferId);
     cancelButton_ = button(window_, L"Отменить", cancelChangesId);
     applyButton_ = button(window_, L"Применить", applyChangesId, BS_PUSHBUTTON, accentBtnStyle);
 
@@ -1039,12 +1079,13 @@ bool App::createPages() {
     segments_[5].buttons = dongleLedSeg_;
     segments_[6].buttons = macroDelaySeg_;
 
-    autoStart_ = demo_ ? false : install::isAutoStartEnabled();
+    syncPreferences();
     updateFonts();
     initTooltips();
     refreshTheme();
+    Button_SetCheck(navigation_[sensorTab], BST_CHECKED);
+    ShowWindow(pages_[sensorTab].window, SW_SHOWNA);
     showDeviceSettings();
-    switchTab(sensorTab);
     if (setupMode_) enterSetupMode();
     motionReady_ = true;
     return true;
@@ -1116,9 +1157,15 @@ void App::initTooltips() {
     bindControlTip(lightsTimerCombo_, L"Время бездействия до выключения подсветки");
     bindControlTip(peakEnabled_, L"Использовать отдельный таймер максимальной производительности сенсора");
     bindControlTip(peakTimerCombo_, L"Период бездействия для режима максимальной производительности");
+    bindControlTip(github_, L"Открыть проект на GitHub");
+    bindControlTip(star_, L"Как поставить звезду на GitHub — инструкция с примерами");
+    bindControlTip(starMenu_, L"Напомнить позже или больше не показывать");
+    bindControlTip(longRange_, rangeTip);
+    bindControlTip(lowBattery_, L"Одно уведомление при заряде ниже 15 %. Для этого включите трей.");
+    bindControlTip(updatesToggle_, L"При запуске проверять последнюю версию на GitHub без отправки данных мыши");
     bindControlTip(minimize_, L"При закрытии окна утилита остаётся работать в системном трее");
     bindControlTip(autostart_, L"Автоматически запускать драйвер в системном трее при входе в Windows");
-    bindControlTip(backupButton_, L"Сохранить полный дамп памяти EEPROM (192 байта) в файл .bin");
+    bindControlTip(backupButton_, L"Сохранить настройки без макросов и параметров ресивера");
     bindControlTip(restoreButton_, L"Восстановить настройки мыши из ранее сохранённого файла .bin");
     bindControlTip(factoryReset_, factoryResetTip);
     bindControlTip(uninstall_, uninstallTip);
@@ -1366,7 +1413,7 @@ int App::layoutPage(Tab tab, int width, bool place) {
         // Left column: Macro slots list card
         addCard(x, y, leftW, totalH, 8.0f, 8.0f, 8.0f, 8.0f,
                 iconLedSpeed, L"Макросы",
-                L"Сохранённые макросы в памяти мыши (до 8 слотов). Выберите макрос для настройки и назначения на кнопку.",
+                L"Сохранённые макросы в памяти мыши (до 16 слотов). Выберите макрос для настройки и назначения на кнопку.",
                 42, 16, true);
         pos(macroList_, x + 8, y + 48, leftW - 16, totalH - 96);
         pos(macroNew_, x + 8, y + totalH - 38, 92, 30);
@@ -1514,7 +1561,7 @@ int App::layoutPage(Tab tab, int width, bool place) {
     }
 
     // Section 5: System (PowerToys 2px stacked SettingsCards)
-    const int rowH = 44;
+    const int rowH = 39;
     const int step = rowH + stackGap;
     const int ctrlOff = (rowH - 30) / 2;
 
@@ -1524,27 +1571,34 @@ int App::layoutPage(Tab tab, int width, bool place) {
             rowH, 160);
     pos(lightsTimerCombo_, x + available - inset - 132, y + ctrlOff, 132, 280);
 
-    addCard(x, y + step, available, rowH, 2.0f, 2.0f, 2.0f, 2.0f,
+    addCard(x, y + step, available, rowH, 2.0f, 2.0f, 8.0f, 8.0f,
             iconPeak, L"Максимальная производительность",
             L"Отдельный таймер сенсора в режиме Peak Performance.", rowH, 216);
     pos(peakEnabled_, x + available - inset - 46, y + step + ctrlOff, 46, 30);
     pos(peakTimerCombo_, x + available - inset - 188, y + step + ctrlOff, 132, 280);
 
-    addCard(x, y + step * 2, available, rowH, 2.0f, 2.0f, 2.0f, 2.0f,
-            iconTray, L"Сворачивать в трей при закрытии",
-            L"При закрытии окна утилита остаётся работать в области уведомлений Windows.",
-            rowH, 74);
-    pos(minimize_, x + available - inset - 46, y + step * 2 + ctrlOff, 46, 30);
+    addHeading(x, y + step * 2 + 8, available, L"Поведение программы");
+    y += 30;
+    const auto preference = [&](int row, int icon, PCWSTR title, PCWSTR tip, HWND toggle) {
+        const int top = y + step * row;
+        const float radius = row == 2 ? 8.0f : 2.0f;
+        const float bottom = row == 5 ? 8.0f : 2.0f;
+        addCard(x, top, available, rowH, radius, radius, bottom, bottom, icon, title, tip, rowH, 74);
+        pos(toggle, x + available - inset - 46, top + ctrlOff, 46, 30);
+    };
+    preference(2, iconTray, L"Сворачивать в трей при закрытии",
+               L"Оставлять программу в области уведомлений Windows.", minimize_);
+    preference(3, iconAutoStart, L"Запускать вместе с Windows",
+               L"Запускать сразу в трее при входе в систему.", autostart_);
+    preference(4, iconPeak, L"Уведомлять о низком заряде (< 15%)",
+               L"Доступно при работе в трее. Повторное уведомление возможно после заряда выше 20%.", lowBattery_);
+    preference(5, iconRefresh, L"Проверять обновления при запуске",
+               L"Проверять последнюю версию на GitHub. Загрузка только по вашему выбору.", updatesToggle_);
 
-    addCard(x, y + step * 3, available, rowH, 2.0f, 2.0f, 2.0f, 2.0f,
-            iconAutoStart, L"Запускать вместе с Windows",
-            L"Автоматический запуск драйвера в системном трее при входе в систему.",
-            rowH, 74);
-    pos(autostart_, x + available - inset - 46, y + step * 3 + ctrlOff, 46, 30);
-
-    addCard(x, y + step * 4, available, rowH, 2.0f, 2.0f, 8.0f, 8.0f,
+    y += step * 2 + 8;
+    addCard(x, y + step * 4, available, rowH, 8.0f, 8.0f, 8.0f, 8.0f,
             iconBackup, L"Резервная копия EEPROM (192 Б)",
-            L"Экспорт полного дампа памяти настроек мыши (192 байта) в файл .bin или восстановление из него.",
+            L"Настройки и назначения кнопок без макросов и параметров ресивера.",
             rowH, 232);
     pos(backupButton_, x + available - inset - 208, y + step * 4 + ctrlOff, 100, 30);
     pos(restoreButton_, x + available - inset - 100, y + step * 4 + ctrlOff, 100, 30);
@@ -1554,8 +1608,7 @@ int App::layoutPage(Tab tab, int width, bool place) {
     addHeading(x, rxHeadY, available, L"Ресивер 2.4G");
     const int rxY = rxHeadY + 22;
     addCard(x, rxY, available, rowH, 8.0f, 8.0f, 2.0f, 2.0f,
-            iconPolling, L"Дистанционный режим",
-            L"Усиливает защиту 2.4G сигнала от помех на расстоянии (немного снижает автономность мыши).",
+            iconPolling, L"Увеличенная дальность связи", rangeTip,
             rowH, 74);
     pos(longRange_, x + available - inset - 46, rxY + ctrlOff, 46, 30);
 
@@ -1606,31 +1659,42 @@ void App::layout(bool snapSegments) {
         move(navigation_[i], 8, 76 + i * 38, kSidebarW - 16, 36);
 
     const int normalWidth = std::max(1, width - kSidebarW);
-    const int viewportHeight = std::max(1, height - footerH);
-    footerRect_ = {scale(kSidebarW), scale(viewportHeight), rect.right, rect.bottom};
-    move(cancelButton_, width - footerButtonSpace, viewportHeight + 8, 104, 32);
-    move(applyButton_, width - 20 - 116, viewportHeight + 8, 116, 32);
+    const int bottom = std::max(1, height - footerH);
+    const int viewportHeight = bottom;
+    footerRect_ = {scale(kSidebarW), scale(bottom), rect.right, rect.bottom};
+    layoutNotices(bottom);
+    move(cancelButton_, width - footerButtonSpace, bottom + 8, 104, 32);
+    move(applyButton_, width - 20 - 116, bottom + 8, 116, 32);
     Page& page = pages_[selected_];
-    page.height = layoutPage(selected_, normalWidth, false);
-    const bool scrollbar = page.height > viewportHeight;
-    const int scrollWidth = logical(GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_));
-    page.width = normalWidth - (scrollbar ? scrollWidth : 0);
-    page.viewportHeight = viewportHeight;
-    page.height = layoutPage(selected_, page.width, false);
-    page.scroll = std::clamp(page.scroll, 0, std::max(0, page.height - viewportHeight));
+    const bool corded = mouse::cordedMode(draft_.pollingIndex);
+    // Geometry is independent of hover, selected controls and live telemetry.
+    if (page.layoutWidth != normalWidth || page.viewportHeight != viewportHeight ||
+        page.layoutDpi != dpi_ || page.layoutCount != draft_.count || page.layoutCorded != corded) {
+        page.layoutWidth = normalWidth;
+        page.layoutDpi = dpi_;
+        page.layoutCount = draft_.count;
+        page.layoutCorded = corded;
+        page.height = layoutPage(selected_, normalWidth, false);
+        const bool scrollbar = page.height > viewportHeight;
+        const int scrollWidth = logical(GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_));
+        page.width = normalWidth - (scrollbar ? scrollWidth : 0);
+        page.viewportHeight = viewportHeight;
+        if (scrollbar) page.height = layoutPage(selected_, page.width, false);
+        page.scroll = std::clamp(page.scroll, 0, std::max(0, page.height - viewportHeight));
 
-    SetWindowPos(page.window, HWND_TOP, scale(kSidebarW), 0,
-                 scale(normalWidth), scale(viewportHeight), SWP_NOACTIVATE);
-    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
-    info.nMax = std::max(0, page.height - 1);
-    info.nPage = static_cast<UINT>(std::max(0, viewportHeight));
-    info.nPos = page.scroll;
-    SetScrollInfo(page.window, SB_VERT, &info, TRUE);
-    ShowScrollBar(page.window, SB_VERT, scrollbar);
-    layoutPage(selected_, page.width, true);
+        SetWindowPos(page.window, HWND_TOP, scale(kSidebarW), 0,
+                     scale(normalWidth), scale(viewportHeight), SWP_NOACTIVATE);
+        SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
+        info.nMax = std::max(0, page.height - 1);
+        info.nPage = static_cast<UINT>(std::max(0, viewportHeight));
+        info.nPos = page.scroll;
+        SetScrollInfo(page.window, SB_VERT, &info, TRUE);
+        ShowScrollBar(page.window, SB_VERT, scrollbar);
+        layoutPage(selected_, page.width, true);
+        updatePageTooltips(selected_);
+    }
     updateNavPill();
     updateSegments(snapSegments);
-    updatePageTooltips(selected_);
     if (overlayVisible_) {
         SetWindowPos(overlay_, HWND_TOP, 0, 0, rect.right, rect.bottom, SWP_NOACTIVATE);
     }
@@ -1684,11 +1748,14 @@ void App::revealFocus(HWND controlWindow) {
 
 void App::switchTab(Tab tab, bool focusMenu) {
     if (selected_ == macroTab && tab != macroTab) stopMacroRecording();
-    const bool changed = selected_ != tab;
+    const Tab previous = selected_;
+    const bool changed = previous != tab;
     selected_ = tab;
+    if (tab == macroTab && !macrosReady_ && canEdit()) start(Job{Operation::refresh});
     hoverHelp_ = displayedHelp_ = nullptr;
     helpAlpha_.snap(0.0f);
     for (int i = 0; i < tabCount; ++i) {
+        if (i != previous && i != tab) continue;
         Button_SetCheck(navigation_[i], i == tab ? BST_CHECKED : BST_UNCHECKED);
         ShowWindow(pages_[i].window, i == tab ? SW_SHOWNA : SW_HIDE);
         InvalidateRect(navigation_[i], nullptr, FALSE);
@@ -1699,7 +1766,6 @@ void App::switchTab(Tab tab, bool focusMenu) {
         pageSlide_.snap(1.0f);
         pageSlide_.target = 0.0f;
     }
-    updateStatus();
     ensureAnimTimer();
 }
 
@@ -1759,6 +1825,7 @@ void App::commitDebounceIfChanged() {
 
 void App::resetDraft() {
     draft_ = settings_;
+    macroConflict_ = false;
     stageSources_ = mouse::originalStages;
     draftRecovery_ = false;
     activeStageEdited_ = false;
@@ -1766,6 +1833,7 @@ void App::resetDraft() {
 }
 
 void App::showDeviceSettings(bool preserveInput) {
+    if (deferredPages_) return;
     syncing_ = true;
     const HWND focused = preserveInput ? GetFocus() : nullptr;
     const auto select = [](HWND button, bool checked) {
@@ -1801,8 +1869,7 @@ void App::showDeviceSettings(bool preserveInput) {
         select(dongleLedSeg_[i], draft_.dongleLedMode == i + 1);
     select(macroDelaySeg_[0], !macroFixedDelay_);
     select(macroDelaySeg_[1], macroFixedDelay_);
-    select(minimize_, minimizeToTray_);
-    select(autostart_, autoStart_);
+    syncPreferences();
 
     if (focused != debounceEdit_ || debounceEditValue() != draft_.debounceMs)
         setDebounceDraft(draft_.debounceMs);
@@ -2056,12 +2123,6 @@ void App::stepAnimations(float dt, bool settle) {
         RECT damage = page.titleRect;
         damage.bottom += scale(7);
         InvalidateRect(page.window, &damage, FALSE);
-        for (size_t i = 0; i < page.cardCount; ++i) {
-            const auto& card = page.cards[i];
-            RECT header = card.rect;
-            header.bottom = std::min(header.bottom, header.top + card.headerHeight);
-            InvalidateRect(page.window, &header, FALSE);
-        }
     }
     for (size_t i = 0; i < rowAlpha_.size(); ++i) {
         if (step(rowAlpha_[i])) {
@@ -2202,6 +2263,7 @@ void App::updateOverlayFrame() {
 }
 
 void App::recoverWindowPaint() {
+    if (deferredPages_ || !IsWindowVisible(window_)) return;
     if (overlay_ && !overlayBlocking_ && (GetWindowLongPtrW(overlay_, GWL_STYLE) & WS_VISIBLE)) {
         overlayVisible_ = true;
         overlayAlpha_.snap(0.0f);
@@ -2212,6 +2274,7 @@ void App::recoverWindowPaint() {
 }
 
 void App::updateEnabled() {
+    if (deferredPages_) return;
     // Keep controls visually enabled during foregroundBusy() so Edit boxes never flash white;
     // the translucent dim overlay blocks all mouse & keyboard input while busy!
     const bool ready = online_ && loaded_;
@@ -2233,11 +2296,11 @@ void App::updateEnabled() {
     for (const auto& m : draft_.macros) if (m.present) ++macroCount;
     const bool hasMacro = selectedMacro_ >= 0 && selectedMacro_ < mouse::macroSlots &&
                           draft_.macros[selectedMacro_].present;
-    const bool macroEd = ready && hasMacro;
+    const bool macroEd = ready && macrosReady_ && hasMacro;
     const int boundBtn = hasMacro ? macroBoundButton(selectedMacro_) : -1;
     const auto repSel = static_cast<int>(SendMessageW(macroRepeatCombo_, CB_GETCURSEL, 0, 0));
-    EnableWindow(macroList_, ready && !macroRecording_);
-    EnableWindow(macroNew_, ready && !macroRecording_ && macroCount < mouse::macroSlots);
+    EnableWindow(macroList_, ready && macrosReady_ && !macroRecording_);
+    EnableWindow(macroNew_, ready && macrosReady_ && !macroRecording_ && macroCount < mouse::macroSlots);
     EnableWindow(macroDel_, macroEd && !macroRecording_);
     EnableWindow(macroBtnCombo_, macroEd && !macroRecording_);
     EnableWindow(macroRepeatCombo_, macroEd && !macroRecording_ && boundBtn >= 0);
@@ -2270,8 +2333,8 @@ void App::updateEnabled() {
 void App::updateDraftActions() {
     const bool pending = hasPendingChanges();
     const bool enabled = canEdit() && pending;
-    EnableWindow(cancelButton_, enabled);
-    EnableWindow(applyButton_, enabled);
+    EnableWindow(cancelButton_, pending && !foregroundBusy() && !exitPending_);
+    EnableWindow(applyButton_, enabled && (macrosReady_ || !dirtyMacros()));
     if (pendingAppearance_ == pending) return;
     pendingAppearance_ = pending;
     invalidateHelp();
@@ -2291,7 +2354,7 @@ void App::updateActiveStage() {
 }
 
 void App::updateStatus() {
-    updateActiveStage();
+    if (!deferredPages_) updateActiveStage();
     if (trayAdded_) {
         if (demo_) wcscpy_s(tray_.szTip, L"Phantom PRO · Демо");
         else if (online_) {
@@ -2299,21 +2362,23 @@ void App::updateStatus() {
             if (percent_ >= 0)
                 text::write(battery, percent_, charging_ ? L"% · Заряжается" : L"%");
             else wcscpy_s(battery, charging_ ? L"Заряжается" : L"Заряд неизвестен");
-            if (loaded_) text::write(stage, L" · ", settings_.dpi[settings_.active],
-                                     L" DPI · ", settings_.debounceMs, L" мс");
-            text::write(tray_.szTip, L"Phantom PRO · На связи · ", battery, stage);
+            if (loaded_) text::write(stage, L" | ", settings_.dpi[settings_.active], L" DPI");
+            text::write(tray_.szTip, L"Ardor Phantom PRO: ", battery, stage);
         }
         else if (statusKnown_) wcscpy_s(tray_.szTip, L"Phantom PRO · Спит");
         else wcscpy_s(tray_.szTip, L"Phantom PRO · Нет связи");
         tray_.uFlags = NIF_TIP | NIF_SHOWTIP;
         Shell_NotifyIconW(NIM_MODIFY, &tray_);
     }
+    updateBatteryAlert();
+    if (deferredPages_) return;
     InvalidateRect(window_, nullptr, FALSE);
     if (pages_[selected_].window)
         InvalidateRect(pages_[selected_].window, nullptr, FALSE);
 }
 
 void App::refreshTheme() {
+    if (deferredPages_) return;
     theme_.update(window_, demoTheme_);
     const HICON nextSmall = static_cast<HICON>(LoadImageW(
         instance_, MAKEINTRESOURCEW(1), IMAGE_ICON, scale(16), scale(16), LR_DEFAULTCOLOR));
@@ -2389,30 +2454,20 @@ void App::paintWindow(HDC targetDc) {
     if (!setupMode_ && navPillReady_)
         fillRoundRectA(dc, navPillRect(), scalef(1.5f), fromColorRef(theme_.accent));
 
-    if (!setupMode_ && footerRect_.top > scale(280)) {
-        const RECT brand{scale(18), footerRect_.top, scale(42), client.bottom};
-        drawIconResA(dc, iconAppLogo, brand, scalef(22.0f),
-                     theme_.dark ? rgba(255, 255, 255) : rgba(0, 134, 154));
-        const int cy = (footerRect_.top + client.bottom) / 2;
-        const RECT product{scale(50), cy - scale(16), scale(kSidebarW - 8), cy};
-        const RECT version{product.left, cy, product.right, cy + scale(16)};
-        constexpr UINT format = DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
-        drawTextA(dc, kFontText, scalef(12.0f), true, L"Advanced Driver", product, theme_.textSecondary, format);
-        drawTextA(dc, kFontText, scalef(11.0f), false, L"Unofficial · " ARDOR_WIDE_BUILD_LABEL,
-                  version, theme_.textTertiary, format);
-    }
-
     if (!setupMode_ && RectVisible(targetDc, &footerRect_)) {
         fillRectA(dc, footerRect_, theme_.contentFrameFill);
         drawDividerA(dc, footerRect_.left, footerRect_.right, footerRect_.top, theme_.dividerColor);
-        RECT label{footerRect_.left + scale(20), footerRect_.top,
-                   footerRect_.right - scale(footerButtonSpace + 12), footerRect_.bottom};
         constexpr UINT format = DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
-        if (hasPendingChanges()) {
-            fillCircleA(dc, static_cast<float>(label.left + scale(3)),
-                        static_cast<float>(label.top + label.bottom) * 0.5f,
-                        scalef(3.0f), fromColorRef(theme_.statusWarn));
-            label.left += scale(14);
+        const int left = footerRect_.left + scale(release_.tag.empty() ? 20 : showUpgrade() ? 228 : 140);
+        const RECT label{left, footerRect_.top, footerRect_.right - scale(footerButtonSpace + 6), footerRect_.bottom};
+        if (noticeError_ || (selected_ == macroTab && loaded_ && !macrosReady_)) {
+            drawTextA(dc, kFontText, scalef(12.0f), false,
+                noticeError_ && notice_[0] ? notice_ : L"Повторите чтение кнопкой «Обновить»",
+                label, fromColorRef(theme_.statusErr), format);
+        } else if (showUpgrade()) {
+            drawTextA(dc, kFontText, scalef(13.0f), true, (L"Доступна " + release_.tag).c_str(),
+                      label, theme_.textPrimary, format);
+        } else if (hasPendingChanges()) {
             drawTextA(dc, kFontText, scalef(12.0f), false, L"Есть несохранённые изменения",
                       label, theme_.textSecondary, format);
         }
@@ -2577,11 +2632,10 @@ LRESULT CALLBACK App::setupProc(HWND window, UINT message, WPARAM wParam, LPARAM
 
 void App::resizeWindowForMode(bool setup) {
     if (!window_) return;
-    const int targetW = scale(setup ? kSetupWinW : kMainWinW);
-    const int targetH = scale(setup ? kSetupWinH : kMainWinH);
+    int targetW = scale(setup ? kSetupWinW : kMainWinW);
+    int targetH = scale(setup ? kSetupWinH : kMainWinH);
     RECT rc{};
     GetWindowRect(window_, &rc);
-    if ((rc.right - rc.left) == targetW && (rc.bottom - rc.top) == targetH) return;
     if (rc.left <= -5000 || rc.top <= -5000) {
         SetWindowPos(window_, nullptr, 0, 0, targetW, targetH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         return;
@@ -2591,10 +2645,13 @@ void App::resizeWindowForMode(bool setup) {
     if (const HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST)) {
         MONITORINFO mi{sizeof(mi)};
         if (GetMonitorInfoW(mon, &mi)) {
+            targetW = std::min<int>(targetW, mi.rcWork.right - mi.rcWork.left);
+            targetH = std::min<int>(targetH, mi.rcWork.bottom - mi.rcWork.top);
             x = std::clamp<int>(x, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - targetW));
             y = std::clamp<int>(y, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - targetH));
         }
     }
+    if (rc.left == x && rc.top == y && rc.right - x == targetW && rc.bottom - y == targetH) return;
     SetWindowPos(window_, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -2605,8 +2662,10 @@ void App::enterSetupMode() {
     KillTimer(window_, batteryTimer);
     pollInterval_ = 0;
     setupDir_ = demo_ ? install::defaultInstallDir() : install::setupInstallDir();
-    Button_SetCheck(setupAutoStart_, demo_ || install::needsFirstRunSetup() || autoStart_
+    Button_SetCheck(setupAutoStart_, autoStart_
                     ? BST_CHECKED : BST_UNCHECKED);
+    counted_ = false;
+    for (HWND h : {github_, star_, starMenu_, upgrade_, defer_}) ShowWindow(h, SW_HIDE);
     ShowWindow(refresh_, SW_HIDE);
     ShowWindow(cancelButton_, SW_HIDE);
     ShowWindow(applyButton_, SW_HIDE);
@@ -2627,9 +2686,14 @@ void App::enterMainMode() {
     ShowWindow(applyButton_, SW_SHOWNA);
     for (HWND nav : navigation_) ShowWindow(nav, SW_SHOW);
     switchTab(sensorTab, true);
-    if (!demo_ && !trayAdded_) addTrayIcon();
-    autoStart_ = demo_ ? autoStart_ : install::isAutoStartEnabled();
-    Button_SetCheck(autostart_, autoStart_ ? BST_CHECKED : BST_UNCHECKED);
+    if (autoStart_) {
+        minimizeToTray_ = true;
+        saveNumber(trayPreference, 1);
+    }
+    syncPreferences();
+    if (!trayAdded_) addTrayIcon();
+    trackOpening(IsWindowVisible(window_) && !IsIconic(window_));
+    startUpdateCheck();
     layout();
     start(Job{Operation::refresh});
     schedulePoll();
@@ -2754,13 +2818,13 @@ void App::paintPage(Tab tab, HDC targetDc) {
     PCWSTR syncText = L"Синхронизировано";
     if (foregroundBusy()) {
         syncDot = fromColorRef(theme_.accent, 255);
-        syncText = L"Запись…";
+        syncText = job_.operation == Operation::refresh ? L"Чтение…" : L"Запись…";
+    } else if (noticeError_ || (tab == macroTab && !macrosReady_ && loaded_)) {
+        syncDot = fromColorRef(theme_.statusErr);
+        syncText = L"Проверьте данные";
     } else if (hasPendingChanges()) {
         syncDot = fromColorRef(theme_.statusWarn);
         syncText = L"Не применено";
-    } else if (noticeError_) {
-        syncDot = fromColorRef(theme_.statusErr, 255);
-        syncText = L"Ошибка";
     } else if (!demo_ && !online_) {
         syncDot = fromColorRef(statusKnown_ ? theme_.statusWarn : theme_.statusErr, 255);
         syncText = statusKnown_ ? L"Сон" : L"Нет связи";
@@ -2800,13 +2864,13 @@ void App::paintPage(Tab tab, HDC targetDc) {
             drawDividerA(dc, c.rect.left + 1, c.rect.right - 1, c.rect.top + headerH, theme_.dividerColor);
         if (c.iconRes > 0) {
             const RECT iconR{c.rect.left + scale(16), c.rect.top, c.rect.left + scale(42), c.rect.top + headerH};
-            drawIconResA(dc, c.iconRes, iconR, scalef(17.0f), opacity(theme_.textSecondary, entrance));
+            drawIconResA(dc, c.iconRes, iconR, scalef(17.0f), theme_.textSecondary);
         }
         if (c.title) {
             const int textLeft = c.iconRes > 0 ? c.rect.left + scale(48) : c.rect.left + scale(16);
             const RECT tR{textLeft, c.rect.top, c.rect.right - c.rightReserve, c.rect.top + headerH};
             drawTextA(dc, kFontText, scalef(14.0f), false, c.title, tR,
-                      opacity(theme_.textPrimary, entrance), DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+                      theme_.textPrimary, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         }
     }
 
@@ -2885,7 +2949,8 @@ void App::paintPage(Tab tab, HDC targetDc) {
         const bool hasMacro = selectedMacro_ >= 0 && selectedMacro_ < mouse::macroSlots &&
                               draft_.macros[selectedMacro_].present;
         if (!hasMacro || draft_.macros[selectedMacro_].count == 0) {
-            PCWSTR hint = !hasMacro
+            PCWSTR hint = !macrosReady_ ? L"Макросы не загружены. Нажмите «Обновить»."
+                : !hasMacro
                 ? L"Создайте макрос кнопкой «+ Новый»"
                 : (macroRecording_
                    ? L"Запись идёт… Нажимайте клавиши. Esc — остановить."
@@ -3053,7 +3118,9 @@ void App::paintWidget(HWND widget, HDC targetDc, const WidgetMotion& motion) {
                                : theme_.textDisabled;
 
     // Seamless translucent layer matching behind each control
-    if (id == applyChangesId || id == cancelChangesId || id == setupSkipId || id == setupNextId) {
+    if (id == githubId || id == starId || id == starMenuId) {
+        if (!theme_.micaActive) fillRectA(dc, bounds, fromColorRef(theme_.background));
+    } else if (id == upgradeId || id == deferId || id == applyChangesId || id == cancelChangesId || id == setupSkipId || id == setupNextId) {
         if (!theme_.micaActive) fillRectA(dc, bounds, fromColorRef(theme_.background));
         fillRectA(dc, bounds, theme_.contentFrameFill);
     } else if (!theme_.micaActive) {
@@ -3233,7 +3300,35 @@ void App::paintWidget(HWND widget, HDC targetDc, const WidgetMotion& motion) {
         fillCircleA(dc, cx, cy, scalef(3.2f) * std::clamp(motion.selection.value, 0.0f, 1.15f),
                     opacity(fromColorRef(theme_.onAccent), on));
     } else {
-        if (id >= removeId && id < removeId + mouse::slots) {
+        if (id == starId || id == starMenuId) {
+            fillRoundRectA(dc, bounds, scalef(5.0f), interaction(transparent, theme_.navHoverFill, theme_.controlPressed));
+            if (id == starId) {
+                const RECT glyph{scale(9), 0, scale(33), h};
+                const RECT title{scale(42), h / 2 - scale(15), bounds.right, h / 2 + scale(1)};
+                const RECT sub{title.left, h / 2 + scale(1), bounds.right, h / 2 + scale(15)};
+                drawTextA(dc, kFontIcons, scalef(16.0f), false, L"\uE734", glyph, smartAccent, centered);
+                drawTextA(dc, kFontText, scalef(12.0f), false, text, title,
+                          mixColor(theme_.textSecondary, theme_.textPrimary, hover), leftAligned);
+                drawTextA(dc, kFontText, scalef(10.5f), false, L"бесплатно", sub,
+                          mixColor(theme_.textTertiary, theme_.textSecondary, hover), leftAligned);
+            } else {
+                drawTextA(dc, kFontIcons, scalef(15.0f), false, L"\uE712", bounds, theme_.textSecondary, centered);
+            }
+        } else if (id == githubId) {
+            fillRoundRectA(dc, bounds, scalef(6.0f), interaction(transparent, theme_.navHoverFill, theme_.controlPressed));
+            const RECT logo{scale(10), 0, scale(34), h};
+            drawIconResA(dc, iconAppLogo, logo, scalef(22.0f),
+                         theme_.dark ? rgba(255, 255, 255) : rgba(0, 134, 154));
+            const RECT title{scale(42), h / 2 - scale(16), bounds.right - scale(31), h / 2};
+            const RECT version{title.left, h / 2, title.right, h / 2 + scale(16)};
+            const RECT arrow{bounds.right - scale(30), 0, bounds.right - scale(6), h};
+            drawTextA(dc, kFontText, scalef(12.0f), true, L"Advanced Driver", title,
+                      mixColor(theme_.textSecondary, theme_.textPrimary, hover), leftAligned);
+            drawTextA(dc, kFontText, scalef(11.0f), false, L"Unofficial · " ARDOR_TAG, version,
+                      mixColor(theme_.textTertiary, theme_.textSecondary, hover), leftAligned);
+            drawTextA(dc, kFontIcons, scalef(12.0f), false, L"\uE8A7", arrow,
+                      mixColor(theme_.textTertiary, smartAccent, hover), centered);
+        } else if (id >= removeId && id < removeId + mouse::slots) {
             const float danger = std::max(hover, press);
             fillRoundRectA(dc, bounds, scalef(4.0f), opacity(theme_.dangerHoverFill, danger),
                            opacity(theme_.dangerHoverBorder, danger), 1.0f);
@@ -3277,15 +3372,174 @@ void App::paintWidget(HWND widget, HDC targetDc, const WidgetMotion& motion) {
     }
 }
 
-void App::readTrayPreference() {
-    DWORD value = 1, size = sizeof(value);
-    if (!demo_) RegGetValueW(HKEY_CURRENT_USER, settingsKey, trayPreference, RRF_RT_REG_DWORD,
-                             nullptr, &value, &size);
-    minimizeToTray_ = value != 0;
+bool App::saveNumber(PCWSTR key, DWORD value) const {
+    return demo_ || RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, key, REG_DWORD,
+                                    &value, sizeof(value)) == ERROR_SUCCESS;
+}
+
+void App::readPreferences() {
+    if (demo_) return;
+    const auto number = [](PCWSTR name, DWORD fallback = 0) {
+        DWORD value{}, size = sizeof(value);
+        return RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_DWORD,
+                            nullptr, &value, &size) == ERROR_SUCCESS ? value : fallback;
+    };
+    autoStart_ = install::isAutoStartEnabled();
+    const bool savedTray = number(trayPreference) != 0;
+    minimizeToTray_ = startMinimized_ || autoStart_ || savedTray;
+    if (autoStart_ && !savedTray) saveNumber(trayPreference, 1);
+    lowAlert_ = number(L"LowBatteryAlert") != 0;
+    warned_ = number(L"LowBatteryNotified") != 0;
+    checkUpdates_ = number(L"CheckUpdates", 1) != 0;
+    opens_ = number(L"open_count");
+    starDone_ = number(L"star_prompt_done") != 0;
+    wchar_t tag[32]{};
+    DWORD size = sizeof(tag);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"dismissed_update_version", RRF_RT_REG_SZ,
+                     nullptr, tag, &size) == ERROR_SUCCESS) dismissed_ = tag;
+}
+
+void App::syncPreferences() {
+    Button_SetCheck(minimize_, minimizeToTray_ ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(autostart_, autoStart_ ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(lowBattery_, lowAlert_ ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(updatesToggle_, checkUpdates_ ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(lowBattery_, minimizeToTray_);
+}
+
+void App::changePreference(int id, bool enabled) {
+    bool ok = true;
+    if (id == minimizeId || id == autostartId) {
+        const bool tray = id == minimizeId ? enabled : enabled || minimizeToTray_;
+        const bool autorun = id == autostartId ? enabled : enabled && autoStart_;
+        ok = saveNumber(trayPreference, tray);
+        if (ok && autorun != autoStart_ && !demo_ &&
+            !install::setAutoStart(autorun, install::currentExePath())) {
+            saveNumber(trayPreference, minimizeToTray_);
+            ok = false;
+        }
+        if (ok) {
+            minimizeToTray_ = tray;
+            autoStart_ = autorun;
+            if (tray) addTrayIcon();
+            else {
+                KillTimer(window_, trayRetryTimer);
+                if (trayAdded_) Shell_NotifyIconW(NIM_DELETE, &tray_);
+                trayAdded_ = false;
+            }
+        }
+    } else if (id == lowBatteryId && minimizeToTray_) {
+        ok = saveNumber(L"LowBatteryAlert", enabled);
+        if (ok) lowAlert_ = enabled;
+        updateBatteryAlert();
+    } else if (id == updatesId) {
+        ok = saveNumber(L"CheckUpdates", enabled);
+        if (ok) checkUpdates_ = enabled;
+    }
+    syncPreferences();
+    if (!ok) MessageBoxW(window_, L"Не удалось сохранить настройки программы.",
+                         windowTitle, MB_OK | MB_ICONWARNING);
+}
+
+constexpr bool shouldNotify(int percent, bool warned) {
+    return percent >= 0 && percent < 15 && !warned;
+}
+
+void App::updateBatteryAlert() {
+    if (!online_ || percent_ < 0 || percent_ > 100) return;
+    if (percent_ > 20 && warned_) {
+        warned_ = false;
+        saveNumber(L"LowBatteryNotified", 0);
+    }
+    if (!shouldNotify(percent_, warned_) || !lowAlert_ || !trayAdded_ || !minimizeToTray_) return;
+    auto info = tray_;
+    info.uFlags = NIF_INFO;
+    info.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(info.szInfoTitle, L"Низкий заряд Ardor Phantom PRO");
+    text::write(info.szInfo, L"Заряд мыши — ", percent_, L"%. Подключите кабель для зарядки.");
+    if (Shell_NotifyIconW(NIM_MODIFY, &info)) {
+        warned_ = true;
+        saveNumber(L"LowBatteryNotified", 1);
+    }
+}
+
+void App::trackOpening(bool visible) {
+    if (setupMode_ || !visible) { counted_ = false; return; }
+    if (counted_ || starDone_) return;
+    counted_ = true;
+    if (opens_ < MAXDWORD) ++opens_;
+    saveNumber(L"open_count", opens_);
+    if (showStar() && !IsIconic(window_)) layout();
+}
+
+void App::starChoice(bool done) {
+    if (done) {
+        starDone_ = true;
+        saveNumber(L"star_prompt_done", 1);
+    } else {
+        opens_ = 0;
+        saveNumber(L"open_count", 0);
+    }
+    layout();
+}
+
+void App::startUpdateCheck() {
+    if (checkStarted_ || demo_ || !checkUpdates_) return;
+    checkStarted_ = true;
+    check_ = updates::check();
+    checkDeadline_ = GetTickCount64() + 4500;
+    if (check_ && !SetTimer(window_, releaseTimer, 150, nullptr)) check_.reset();
+}
+
+void App::receiveRelease(updates::Release release) {
+    if (!checkUpdates_ || release.tag.empty()) return;
+    release_ = std::move(release);
+    if (!setupMode_ && !IsIconic(window_)) layout();
+}
+
+void App::deferRelease() {
+    dismissed_ = release_.tag;
+    if (!demo_) RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"dismissed_update_version", REG_SZ,
+        dismissed_.c_str(), static_cast<DWORD>((dismissed_.size() + 1) * sizeof(wchar_t)));
+    layout();
+}
+
+void App::layoutNotices(int bottom) {
+    const int left = kSidebarW + 20;
+    move(github_, 8, bottom + 3, kSidebarW - 16, footerH - 6);
+    ShowWindow(github_, SW_SHOWNA);
+    move(upgrade_, left, bottom + 8, 108, 32);
+    move(defer_, left + 116, bottom + 8, 80, 32);
+    ShowWindow(upgrade_, release_.tag.empty() ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(defer_, showUpgrade() ? SW_SHOWNA : SW_HIDE);
+    const bool visible = showStar();
+    if (visible) {
+        move(star_, 8, bottom - 44, kSidebarW - 50, 40);
+        move(starMenu_, kSidebarW - 40, bottom - 40, 32, 32);
+    } else if (GetFocus() == star_ || GetFocus() == starMenu_) {
+        SetFocus(github_);
+    }
+    ShowWindow(star_, visible ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(starMenu_, visible ? SW_SHOWNA : SW_HIDE);
+}
+
+void App::openStarMenu() {
+    if (!showStar()) return;
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT later = 1, never = 2;
+    AppendMenuW(menu, MF_STRING, later, L"Напомнить позже");
+    AppendMenuW(menu, MF_STRING, never, L"Больше не показывать");
+    RECT anchor{};
+    GetWindowRect(starMenu_, &anchor);
+    const int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                                      anchor.left, anchor.top, 0, window_, nullptr);
+    DestroyMenu(menu);
+    if (choice == later || choice == never) starChoice(choice == never);
 }
 
 void App::addTrayIcon() {
-    if (demo_) return;
+    if (demo_ || !minimizeToTray_ || trayAdded_ || setupMode_) return;
     tray_ = {};
     tray_.cbSize = sizeof(tray_);
     tray_.hWnd = window_;
@@ -3306,17 +3560,42 @@ void App::addTrayIcon() {
     updateStatus();
 }
 
+bool App::ensurePages() {
+    if (!deferredPages_) return true;
+    deferredPages_ = false;
+    dpi_ = GetDpiForWindow(window_);
+    readAnimationPreference();
+    return createPages();
+}
+
 void App::showWindow() {
-    ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
+    if (!ensurePages()) {
+        MessageBoxW(window_, L"Не удалось создать интерфейс.", windowTitle, MB_OK | MB_ICONERROR);
+        DestroyWindow(window_);
+        return;
+    }
+    if (dialogOpen_ && !IsWindowEnabled(window_)) {
+        SetForegroundWindow(GetLastActivePopup(window_));
+        return;
+    }
+    if (IsIconic(window_)) ShowWindow(window_, SW_RESTORE);
+    else SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(window_);
 }
 
 void App::openTrayMenu(POINT cursor) {
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING, openTrayId, L"Открыть настройки");
+    AppendMenuW(menu, MF_STRING, openTrayId, L"Открыть");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     const bool ready = online_ && loaded_ && !foregroundBusy() && !exitPending_ && !setupMode_;
+    for (const int index : {3, 5}) {
+        UINT flags = MF_STRING;
+        if (!ready) flags |= MF_GRAYED;
+        if (settings_.pollingIndex == index) flags |= MF_CHECKED;
+        AppendMenuW(menu, flags, static_cast<UINT_PTR>(rateTrayId + index), index == 3 ? L"1000 Гц" : L"4000 Гц");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < static_cast<int>(std::size(trayDebouncePresets)); ++i) {
         wchar_t labelText[40]{};
         text::write(labelText, L"Debounce · ", trayDebouncePresets[i], L" мс");
@@ -3367,7 +3646,7 @@ void App::schedulePoll() {
 }
 
 void App::pollDevice() {
-    if (setupMode_ || busy_ || dialogOpen_ || exitPending_) return;
+    if (setupMode_ || busy_ || dialogOpen_ || exitPending_ || macroRecording_) return;
     Job poll{Operation::battery};
     poll.forceFullRead = pollNeedsFullRead_;
     start(poll);
@@ -3376,6 +3655,7 @@ void App::pollDevice() {
 
 void App::start(Job job) {
     if (foregroundBusy() || exitPending_) return;
+    if (job.operation != Operation::battery) stopMacroRecording();
     if (busy_) {
         if (job.operation != Operation::battery) {
             pending_ = job;
@@ -3385,6 +3665,8 @@ void App::start(Job job) {
         }
         return;
     }
+    job.loadMacros = (selected_ == macroTab || dirtyMacros()) &&
+        (job.operation != Operation::battery || !loaded_ || job.forceFullRead);
     job_ = job;
     busy_ = true;
     worker_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, worker, this, 0, nullptr));
@@ -3395,6 +3677,7 @@ void App::start(Job job) {
     } else if (job.operation != Operation::battery) {
         noticeError_ = false;
     }
+    if (busy_ && job.operation == Operation::battery) return;
     updateEnabled();
     updateStatus();
 }
@@ -3405,7 +3688,15 @@ void App::finish() {
     CloseHandle(worker_);
     worker_ = nullptr;
     busy_ = false;
-    if (exitPending_) { DestroyWindow(window_); return; }
+    const bool closing = exitPending_;
+    if (job_.operation == Operation::battery && !closing && !pending_ && !setupRequested_ &&
+        !pollNeedsFullRead_ && !noticeError_ && job_.successful && job_.online && loaded_ &&
+        job_.hasSettings && job_.settings == settings_ && job_.percent == percent_ &&
+        job_.charging == charging_ && job_.macrosReady == macrosReady_ &&
+        job_.settings.longRangeSupported == settings_.longRangeSupported &&
+        job_.settings.dongleLedSupported == settings_.dongleLedSupported &&
+        job_.settings.dongleLedColors == settings_.dongleLedColors) return;
+    exitPending_ = false;
     const Job result = job_;
     if (result.statusChecked) {
         statusKnown_ = result.statusKnown;
@@ -3416,10 +3707,21 @@ void App::finish() {
         percent_ = result.percent;
         charging_ = result.charging;
     }
+    if (!result.successful || !result.online) macrosReady_ = false;
     if (result.hasImage && result.successful) {
+        macrosReady_ = result.macrosReady;
         const auto previous = settings_;
         settings_ = result.hasSettings ? result.settings : mouse::decode(result.image);
         loaded_ = true;
+        if (macrosReady_) {
+            const auto conflicts = [](const auto& base, const auto& edited, const auto& live) {
+                for (size_t i = 0; i < base.size(); ++i)
+                    if (base[i] != edited[i] && base[i] != live[i] && edited[i] != live[i]) return true;
+                return false;
+            };
+            macroConflict_ |= conflicts(previous.macros, draft_.macros, settings_.macros) ||
+                              conflicts(previous.buttons, draft_.buttons, settings_.buttons);
+        }
         if (result.operation == Operation::applyBatch || result.operation == Operation::restore ||
             result.operation == Operation::factoryReset) {
             resetDraft();
@@ -3433,10 +3735,12 @@ void App::finish() {
             draft_ = priorDraft != previous ? mouse::rebaseChanges(
                 previous, priorDraft, settings_, stageSources_, !activeStageEdited_) : settings_;
             if (draft_ == settings_) {
+                macroConflict_ = false;
                 stageSources_ = mouse::originalStages;
                 activeStageEdited_ = false;
             }
-            if (draft_ != priorDraft) showDeviceSettings(true);
+            if (draft_ != priorDraft || draft_.longRangeSupported != priorDraft.longRangeSupported ||
+                draft_.dongleLedSupported != priorDraft.dongleLedSupported) showDeviceSettings(true);
         }
     }
 
@@ -3460,8 +3764,11 @@ void App::finish() {
     updateEnabled();
     updateStatus();
     schedulePoll();
-    if (setupRequested_ && !dialogOpen_) {
-        pending_.reset();
+    if (closing && !result.successful && !pending_) {
+        if (!IsWindowVisible(window_)) showWindow();
+        return;
+    }
+    if (!closing && !pending_ && setupRequested_ && !dialogOpen_) {
         updateOverlay();
         enterSetupMode();
         return;
@@ -3469,12 +3776,22 @@ void App::finish() {
     if (pending_) {
         const Job next = *pending_;
         pending_.reset();
-        if (next.operation == Operation::refresh || (online_ && loaded_)) start(next);
+        if (next.operation == Operation::refresh || (online_ && loaded_)) {
+            start(next);
+            exitPending_ = closing && busy_;
+        }
         else {
             noticeError_ = true;
+            wcscpy_s(notice_, L"Нет связи. Разбудите мышь и повторите операцию.");
+            if (!IsWindowVisible(window_)) showWindow();
+            dialogOpen_ = true;
+            MessageBoxW(window_, notice_, windowTitle, MB_OK | MB_ICONWARNING);
+            dialogOpen_ = false;
             updateEnabled();
             updateStatus();
         }
+    } else if (closing) {
+        command(exitTrayId, BN_CLICKED, nullptr);
     } else if (pollNeedsFullRead_) {
         pollDevice();
     }
@@ -3573,7 +3890,7 @@ void App::backupDialog(bool save) {
     dialogOpen_ = true;
     bool chosen = (save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog)) != FALSE;
     if (chosen && !save)
-        chosen = MessageBoxW(window_, L"Перезаписать текущие настройки EEPROM из выбранного файла?",
+        chosen = MessageBoxW(window_, L"Перезаписать настройки и назначения кнопок?\n\nМакросы и настройки ресивера не входят в файл. Кнопки будут запускать макросы из текущих слотов мыши.\nНесохранённые изменения будут потеряны.",
             L"Импорт EEPROM", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
     dialogOpen_ = false;
     if (chosen) start(job);
@@ -3674,7 +3991,7 @@ void App::refreshMacroUI(bool preserveNameFocus) {
         std::wstring nm = macroNameToWide(draft_.macros[i].name);
         if (nm.empty()) {
             wchar_t def[32]{};
-            swprintf_s(def, L"Макрос %d", i + 1);
+            text::write(def, L"Макрос ", i + 1);
             nm = def;
         }
         const int idx = static_cast<int>(SendMessageW(macroList_, LB_ADDSTRING, 0,
@@ -3718,7 +4035,7 @@ void App::refreshMacroUI(bool preserveNameFocus) {
         SendMessageW(macroStepsList_, LB_RESETCONTENT, 0, 0);
         for (int k = 0; k < m.count; ++k) {
             wchar_t item[64]{};
-            formatMacroKeyName(m.events[k], item, std::size(item));
+            formatMacroKeyName(m.events[k], item);
             SendMessageW(macroStepsList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
         }
         if (prevStepSel >= 0 && prevStepSel < m.count)
@@ -3794,6 +4111,11 @@ void App::stopMacroRecording() {
         gMacroHook = nullptr;
     }
     if (gMacroRecorderApp == this) gMacroRecorderApp = nullptr;
+    if (std::ranges::any_of(macroKeyDown_, [](bool held) { return held; })) {
+        noticeError_ = true;
+        wcscpy_s(notice_, L"Запись остановлена. Проверьте отпускания клавиш.");
+        InvalidateRect(window_, &footerRect_, FALSE);
+    }
     macroKeyDown_.fill(false);
     refreshMacroUI();
     updateEnabled();
@@ -3877,12 +4199,12 @@ void App::drawMacroListItem(const DRAWITEMSTRUCT& dis) const {
     std::wstring name = macroNameToWide(m.name);
     if (name.empty()) {
         wchar_t def[32]{};
-        swprintf_s(def, L"Макрос %d", slot + 1);
+        text::write(def, L"Макрос ", slot + 1);
         name = def;
     }
     const int bound = macroBoundButton(slot);
     wchar_t sub[64]{};
-    swprintf_s(sub, L"%s · %d шаг.", bound >= 0 ? macroButtonShort[bound] : L"Не назначен", m.count);
+    text::write(sub, bound >= 0 ? macroButtonShort[bound] : L"Не назначен", L" · ", m.count, L" шаг.");
 
     const RECT titleR{card.left + scale(12), card.top + scale(4), card.right - scale(8), card.top + scale(22)};
     const RECT subR{card.left + scale(12), card.top + scale(21), card.right - scale(8), card.bottom - scale(3)};
@@ -3915,9 +4237,9 @@ void App::drawMacroStepItem(const DRAWITEMSTRUCT& dis) const {
     else if (idx % 2 == 1) fillRoundRectA(dc, row, scalef(4.0f), theme_.telemetryFill);
 
     wchar_t num[12]{}, keyName[64]{}, delayStr[24]{};
-    swprintf_s(num, L"%d.", idx + 1);
-    formatMacroKeyName(ev, keyName, std::size(keyName));
-    swprintf_s(delayStr, L"%u мс", static_cast<unsigned>(ev.delayMs));
+    text::write(num, idx + 1, L".");
+    formatMacroKeyName(ev, keyName);
+    text::write(delayStr, ev.delayMs, L" мс");
 
     const RECT numR{row.left + scale(8), row.top, row.left + scale(34), row.bottom};
     const RECT dirR{row.left + scale(36), row.top, row.left + scale(54), row.bottom};
@@ -3978,6 +4300,15 @@ void App::command(int id, int notification, HWND source) {
             wchar_t buf[48]{};
             GetWindowTextW(macroName_, buf, static_cast<int>(std::size(buf)));
             wideToMacroName(buf, draft_.macros[selectedMacro_].name, mouse::maxMacroNameLen);
+            const auto saved = macroNameToWide(draft_.macros[selectedMacro_].name);
+            if (saved != buf) {
+                syncing_ = true;
+                SetWindowTextW(macroName_, saved.c_str());
+                SendMessageW(macroName_, EM_SETSEL, saved.size(), saved.size());
+                syncing_ = false;
+                EDITBALLOONTIP tip{sizeof(tip), L"Имя макроса", L"В памяти мыши доступно 30 байт.", TTI_INFO};
+                SendMessageW(macroName_, EM_SHOWBALLOONTIP, 0, reinterpret_cast<LPARAM>(&tip));
+            }
             refreshMacroUI(true);
             updateDraftActions();
         }
@@ -4055,6 +4386,11 @@ void App::command(int id, int notification, HWND source) {
     if (notification != BN_CLICKED) return;
     if (id >= navigationId && id < navigationId + static_cast<int>(tabCount))
         switchTab(static_cast<Tab>(id - navigationId));
+    else if (id == rateTrayId + 3 || id == rateTrayId + 5) {
+        const int index = id - rateTrayId;
+        if (canEdit() && index != settings_.pollingIndex)
+            start(Job{Operation::setting, mouse::polling, mouse::pollingCodes[index]});
+    }
     else if (id >= presetTrayId && id < presetTrayId + static_cast<int>(std::size(trayDebouncePresets))) {
         const int next = trayDebouncePresets[id - presetTrayId];
         if (canEdit() && next != settings_.debounceMs) start(Job{Operation::setting, mouse::debounce, next});
@@ -4079,11 +4415,19 @@ void App::command(int id, int notification, HWND source) {
         break;
     case cancelChangesId:
         stopMacroRecording();
-        if (canEdit() && hasPendingChanges()) resetDraft();
+        if (hasPendingChanges() && !exitPending_) resetDraft();
         break;
     case applyChangesId:
         stopMacroRecording();
-        if (canEdit() && hasPendingChanges()) {
+        if (canEdit() && hasPendingChanges() && (macrosReady_ || !dirtyMacros())) {
+            if (macroConflict_ && dirtyMacros()) {
+                dialogOpen_ = true;
+                const int answer = MessageBoxW(window_,
+                    L"На мыши изменились макросы или назначения кнопок. Перезаписать их вашими правками?",
+                    windowTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                dialogOpen_ = false;
+                if (answer != IDYES || !canEdit()) break;
+            }
             Job job{Operation::applyBatch};
             job.baseSettings = settings_;
             job.targetSettings = draft_;
@@ -4092,25 +4436,34 @@ void App::command(int id, int notification, HWND source) {
             start(job);
         }
         break;
-    case minimizeId: {
-        minimizeToTray_ = Button_GetCheck(minimize_) == BST_CHECKED;
-        const DWORD value = minimizeToTray_ ? 1 : 0;
-        if (!demo_) RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, trayPreference, REG_DWORD,
-                                    &value, sizeof(value));
+    case minimizeId: case autostartId: case lowBatteryId: case updatesId:
+        if (source) changePreference(id, Button_GetCheck(source) == BST_CHECKED);
+        break;
+    case githubId:
+        ShellExecuteW(window_, L"open", updates::repository, nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case starId: {
+        if (dialogOpen_ || setupMode_ || exitPending_) break;
+        stopMacroRecording();
+        dialogOpen_ = true;
+        const auto result = guide::show(window_, demoTheme_);
+        dialogOpen_ = false;
+        if (result == guide::Result::later || result == guide::Result::done)
+            starChoice(result == guide::Result::done);
+        else if (result == guide::Result::failed)
+            MessageBoxW(window_, L"Не удалось открыть инструкцию. Перейти на GitHub можно по ссылке Advanced Driver.",
+                        windowTitle, MB_OK | MB_ICONWARNING);
         break;
     }
-    case autostartId: {
-        autoStart_ = Button_GetCheck(autostart_) == BST_CHECKED;
-        if (!demo_) {
-            if (!install::setAutoStart(autoStart_, install::currentExePath())) {
-                autoStart_ = install::isAutoStartEnabled();
-                Button_SetCheck(autostart_, autoStart_ ? BST_CHECKED : BST_UNCHECKED);
-                MessageBoxW(window_, L"Не удалось изменить параметр автозапуска Windows.",
-                            L"Ardor Phantom Pro Nordic", MB_OK | MB_ICONWARNING);
-            }
+    case starMenuId: openStarMenu(); break;
+    case upgradeId:
+        if (!release_.url.empty() && reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open",
+            release_.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 && showUpgrade()) {
+            dismissed_ = release_.tag;
+            layout();
         }
         break;
-    }
+    case deferId: deferRelease(); break;
     case setupBrowseId: {
         std::wstring chosen;
         dialogOpen_ = true;
@@ -4132,7 +4485,7 @@ void App::command(int id, int notification, HWND source) {
         const int confirmed = MessageBoxW(window_,
             L"Сбросить все настройки Ardor Phantom PRO Nordic до заводских значений?\n\n"
             L"Текущие профили DPI, частота опроса, Debounce Time и параметры сенсора в памяти мыши будут перезаписаны.\n\n"
-            L"Рекомендуется заранее сохранить резервную копию EEPROM.",
+            L"Сохраните копию EEPROM заранее. Она не включает макросы и параметры ресивера.",
             factoryResetTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         dialogOpen_ = false;
         if (confirmed == IDYES && online_ && loaded_) start(Job{Operation::factoryReset});
@@ -4143,11 +4496,21 @@ void App::command(int id, int notification, HWND source) {
         break;
     case openTrayId: showWindow(); break;
     case exitTrayId:
-        if (busy_) { exitPending_ = true; updateStatus(); }
-        else DestroyWindow(window_);
+        if (dialogOpen_) break;
+        stopMacroRecording();
+        if (busy_) { exitPending_ = true; updateStatus(); break; }
+        if (hasPendingChanges()) {
+            showWindow();
+            dialogOpen_ = true;
+            const int answer = MessageBoxW(window_, L"Выйти без сохранения изменений?",
+                windowTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            dialogOpen_ = false;
+            if (answer != IDYES) break;
+        }
+        DestroyWindow(window_);
         break;
     default:
-        if (!canEdit()) break;
+        if (!canEdit() || (selected_ == macroTab && !macrosReady_)) break;
         if (id == addId) editStageCount(-1);
         else if (id >= removeId && id < removeId + mouse::slots) editStageCount(id - removeId);
         else {
@@ -4184,7 +4547,7 @@ void App::command(int id, int notification, HWND source) {
                         draft_.macros[i] = mouse::MacroSlot{};
                         draft_.macros[i].present = true;
                         wchar_t defName[32]{};
-                        swprintf_s(defName, L"Макрос %d", i + 1);
+                        text::write(defName, L"Макрос ", i + 1);
                         wideToMacroName(defName, draft_.macros[i].name, mouse::maxMacroNameLen);
                         selectedMacro_ = i;
                         break;
@@ -4258,6 +4621,10 @@ LRESULT CALLBACK App::widgetProc(HWND window, UINT message, WPARAM wParam, LPARA
     auto& app = *reinterpret_cast<App*>(context);
     auto& motion = app.widgetMotion_[slot];
     const WidgetStyle style = motion.style;
+    if (message == WM_SETCURSOR && window == app.github_ && LOWORD(lParam) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+    }
     if (message == WM_MOUSEMOVE && IsChild(app.pages_[app.selected_].window, window)) {
         app.updateHoverHelp(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         if (style == editStyle) {
@@ -4465,7 +4832,8 @@ LRESULT CALLBACK App::windowProc(HWND window, UINT message, WPARAM wParam, LPARA
 
 LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
     if (taskbarCreated_ && messageId == taskbarCreated_) {
-        if (!setupMode_ || trayAdded_) addTrayIcon();
+        trayAdded_ = false;
+        if (!setupMode_) addTrayIcon();
         return 0;
     }
     switch (messageId) {
@@ -4474,9 +4842,13 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         QueryPerformanceFrequency(&animFrequency_);
         refreshAnimationInterval();
         if (demo_ && !SetPropW(window_, demoProperty, reinterpret_cast<HANDLE>(1))) return -1;
-        if (!createPages()) return -1;
+        deferredPages_ = startMinimized_ && !setupMode_ && (minimizeToTray_ || demo_);
+        if (!deferredPages_ && !createPages()) return -1;
         return demo_ || SetPropW(window_, instanceProperty, reinterpret_cast<HANDLE>(1)) ? 0 : -1;
     case WM_SIZE:
+        if (deferredPages_) return 0;
+        if (wParam == SIZE_MINIMIZED) stopMacroRecording();
+        trackOpening(wParam != SIZE_MINIMIZED && IsWindowVisible(window_));
         if (wParam != SIZE_MINIMIZED) {
             layout();
             recoverWindowPaint();
@@ -4487,6 +4859,9 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_SHOWWINDOW:
+        if (deferredPages_ && !wParam) return 0;
+        if (!wParam) stopMacroRecording();
+        trackOpening(wParam && !IsIconic(window_));
         if (!wParam) {
             stepAnimations(0.0f, true);
             stopAnimTimer();
@@ -4494,12 +4869,17 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         return DefWindowProcW(window_, messageId, wParam, lParam);
     case WM_ACTIVATE: case WM_ACTIVATEAPP: case WM_EXITSIZEMOVE:
         if ((messageId == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) ||
-            (messageId == WM_ACTIVATEAPP && !wParam)) setHoverHelp(nullptr);
+            (messageId == WM_ACTIVATEAPP && !wParam)) {
+            stopMacroRecording();
+            setHoverHelp(nullptr);
+        }
         recoverWindowPaint();
         return DefWindowProcW(window_, messageId, wParam, lParam);
     case WM_WINDOWPOSCHANGED: {
         const LRESULT result = DefWindowProcW(window_, messageId, wParam, lParam);
         const auto& position = *reinterpret_cast<const WINDOWPOS*>(lParam);
+        if (position.flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
+            trackOpening(IsWindowVisible(window_) && !IsIconic(window_));
         if (!(position.flags & SWP_NOMOVE) &&
             MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST) != monitor_) {
             stopAnimTimer();
@@ -4512,6 +4892,7 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         return result;
     }
     case WM_DISPLAYCHANGE:
+        if (!IsIconic(window_)) resizeWindowForMode(setupMode_);
         stopAnimTimer();
         refreshAnimationInterval();
         recoverWindowPaint();
@@ -4520,16 +4901,18 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wParam);
         navPillReady_ = false;
-        updateFonts();
+        if (!deferredPages_) updateFonts();
         if (tooltip_) SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale(320));
         const auto& rect = *reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(window_, nullptr, rect.left, rect.top, rect.right - rect.left,
                      rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        resizeWindowForMode(setupMode_);
         refreshTheme();
         layout();
         return 0;
     }
     case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA && !IsIconic(window_)) resizeWindowForMode(setupMode_);
         readAnimationPreference();
         ensureAnimTimer();
         [[fallthrough]];
@@ -4539,6 +4922,7 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_PAINT: case WM_PRINTCLIENT: {
         PAINTSTRUCT paint{};
+        if (deferredPages_) return DefWindowProcW(window_, messageId, wParam, lParam);
         const HDC dc = messageId == WM_PAINT ? BeginPaint(window_, &paint)
                                               : reinterpret_cast<HDC>(wParam);
         if (dc) paintWindow(dc);
@@ -4578,7 +4962,17 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_TIMER:
-        if (wParam == trayRetryTimer && !trayAdded_) addTrayIcon();
+        if (wParam == releaseTimer && check_) {
+            if (GetTickCount64() >= checkDeadline_) {
+                KillTimer(window_, releaseTimer);
+                check_.reset();
+            } else if (check_->ready.load(std::memory_order_acquire)) {
+                KillTimer(window_, releaseTimer);
+                auto completed = std::move(check_);
+                receiveRelease(std::move(completed->release));
+            }
+        }
+        else if (wParam == trayRetryTimer && !trayAdded_) addTrayIcon();
         else if (wParam == batteryTimer) pollDevice();
         else if (wParam == animTimer) animateFrame();
         return 0;
@@ -4598,9 +4992,10 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         if (!dialogOpen_) command(exitTrayId, BN_CLICKED, nullptr);
         return 0;
     case trayMessage: {
+        if (dialogOpen_ && !IsWindowEnabled(window_)) { showWindow(); return 0; }
         const UINT event = trayVersion4_ ? LOWORD(lParam) : static_cast<UINT>(lParam);
-        if (event == NIN_SELECT || event == NIN_KEYSELECT ||
-            (!trayVersion4_ && (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK))) showWindow();
+        if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONDBLCLK ||
+            (!trayVersion4_ && event == WM_LBUTTONUP)) showWindow();
         else if (event == WM_CONTEXTMENU || (!trayVersion4_ && event == WM_RBUTTONUP))
             openTrayMenu(trayVersion4_ ? POINT{GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam)} : POINT{-1, -1});
         return 0;
@@ -4613,6 +5008,7 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
         stopMacroRecording();
         RemovePropW(window_, demo_ ? demoProperty : instanceProperty);
         KillTimer(window_, batteryTimer);
+        KillTimer(window_, releaseTimer);
         stopAnimTimer();
         KillTimer(window_, trayRetryTimer);
         if (trayAdded_) Shell_NotifyIconW(NIM_DELETE, &tray_);
@@ -4633,7 +5029,7 @@ LRESULT App::message(UINT messageId, WPARAM wParam, LPARAM lParam) {
 int App::createWindow() {
     INITCOMMONCONTROLSEX libraries{sizeof(libraries), ICC_BAR_CLASSES | ICC_WIN95_CLASSES};
     if (!InitCommonControlsEx(&libraries)) return 1;
-    readTrayPreference();
+    readPreferences();
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSEXW type{sizeof(type)};
     type.hInstance = instance_;
@@ -4652,8 +5048,7 @@ int App::createWindow() {
         MulDiv(initH, static_cast<int>(GetDpiForSystem()), 96), nullptr, nullptr, instance_, this);
     if (!window) return 3;
     SendMessageW(window_, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
-    if (dpi_ != GetDpiForSystem())
-        SetWindowPos(window_, nullptr, 0, 0, scale(initW), scale(initH), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    resizeWindowForMode(setupMode_);
     return 0;
 }
 
@@ -4681,9 +5076,15 @@ int App::run(int show) {
     GdiplusSession gdiplus;
     const int creation = createWindow();
     if (creation) return creation;
-    if (!setupMode_ && !demo_) addTrayIcon();
-    const bool hideInTray = !setupMode_ && startMinimized_ && trayAdded_;
-    ShowWindow(window_, hideInTray ? SW_HIDE : startMinimized_ ? SW_SHOWNORMAL : show);
+    if (!setupMode_) {
+        addTrayIcon();
+        startUpdateCheck();
+    }
+    // Explorer may not have created its notification area yet. The retry timer owns registration.
+    const bool hideInTray = !setupMode_ && startMinimized_ && minimizeToTray_ && !demo_;
+    if (hideInTray) SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+        SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    else ShowWindow(window_, startMinimized_ ? SW_SHOWNORMAL : show);
     if (!hideInTray && GetActiveWindow() == window_) SetFocus(setupMode_ ? setupBrowse_ : navigation_[selected_]);
     if (!setupMode_) {
         start(Job{Operation::refresh});
@@ -4756,6 +5157,23 @@ bool App::testControlInput() {
     return true;
 }
 
+int App::smokeTest(HINSTANCE instance) {
+    GdiplusSession gdiplus;
+    App app(instance, true, 0, false, true);
+    if (app.createWindow()) return 40;
+    app.start(Job{Operation::refresh});
+    app.finish();
+    const bool ready = app.loaded_ && app.deferredPages_ && !app.macrosReady_ && !app.navigation_[0];
+    const bool created = app.ensurePages();
+    if (created) {
+        app.switchTab(macroTab);
+        app.finish();
+    }
+    const bool ok = ready && created && app.macrosReady_ && IsWindowEnabled(app.macroNew_);
+    DestroyWindow(app.window_);
+    return ok ? 0 : 159;
+}
+
 int App::selfTest(HINSTANCE instance) {
     anim::Spring spring;
     spring.target = 1.0f;
@@ -4774,6 +5192,13 @@ int App::selfTest(HINSTANCE instance) {
         spring.active() || spring.step(0.016f)) return 76;
 
     if (const int lockResult = testInstanceLock()) return lockResult;
+    wchar_t eventName[64]{};
+    formatMacroKeyName({true, mouse::macroActionMove, 0x80, 0x7F, 10, true}, eventName);
+    if (wcscmp(eventName, L"Движение (-128, 127)") != 0) return 125;
+    formatMacroKeyName({true, mouse::macroActionKey, 4}, eventName);
+    if (wcscmp(eventName, L"Клавиша A") != 0) return 126;
+    formatMacroKeyName({true, 0xFE, 0x07, 0xBF}, eventName);
+    if (wcscmp(eventName, L"Код 0xBF07") != 0) return 127;
     if (!testInstanceActivation(instance)) return 73;
     GdiplusSession gdiplus;
     App app(instance, true, 0);
@@ -4787,7 +5212,15 @@ int App::selfTest(HINSTANCE instance) {
         if (IsWindowEnabled(app.factoryReset_) || !IsWindowEnabled(app.uninstall_)) return 69;
         app.start(Job{Operation::refresh});
         app.finish();
-        if (!app.loaded_ || !app.online_ || app.foregroundBusy()) return 41;
+        if (!app.loaded_ || !app.online_ || app.foregroundBusy() || app.macrosReady_) return 41;
+        app.draft_.debounceMs = 3;
+        app.online_ = false;
+        app.updateEnabled();
+        if (!IsWindowEnabled(app.cancelButton_) || IsWindowEnabled(app.applyButton_)) return 160;
+        app.command(cancelChangesId, BN_CLICKED, app.cancelButton_);
+        if (app.hasPendingChanges()) return 161;
+        app.online_ = true;
+        app.updateEnabled();
         if (!IsWindowEnabled(app.factoryReset_) || !IsWindowEnabled(app.uninstall_)) return 69;
         app.online_ = false;
         app.updateEnabled();
@@ -4802,20 +5235,21 @@ int App::selfTest(HINSTANCE instance) {
         const auto noScroll = [&] {
             for (int i = 0; i < tabCount; ++i) {
                 app.switchTab(static_cast<Tab>(i));
+                if (app.busy_) app.finish();
                 const auto& page = app.pages_[i];
                 if (page.height > page.viewportHeight || (GetWindowLongPtrW(page.window, GWL_STYLE) & WS_VSCROLL))
                     return false;
             }
             return true;
         };
-        if (!idleActions() || !noScroll()) return 85;
+        if (!idleActions() || !noScroll() || !app.macrosReady_) return 85;
         app.switchTab(systemTab);
         const Page& system = app.pages_[systemTab];
-        if (system.height > system.viewportHeight || system.cardCount != 9 ||
-            system.cards[5].iconRes != iconPolling || system.cards[6].iconRes != iconDpiIndicator ||
-            system.cards[7].iconRes != iconReset || system.cards[8].iconRes != iconTrash ||
-            std::abs(system.cards[8].rect.top - system.cards[7].rect.bottom - app.scale(2)) > 1 ||
-            system.technicalRect.top <= system.cards[8].rect.bottom) return 70;
+        if (system.height > system.viewportHeight || system.cardCount != 11 ||
+            system.cards[7].iconRes != iconPolling || system.cards[8].iconRes != iconDpiIndicator ||
+            system.cards[9].iconRes != iconReset || system.cards[10].iconRes != iconTrash ||
+            std::abs(system.cards[10].rect.top - system.cards[9].rect.bottom - app.scale(2)) > 1 ||
+            system.technicalRect.top <= system.cards[10].rect.bottom) return 70;
         app.draft_.macros[0].present = true;
         strcpy_s(app.draft_.macros[0].name, "DPI");
         app.draft_.macros[5].present = true;
@@ -4829,6 +5263,11 @@ int App::selfTest(HINSTANCE instance) {
         app.selectedMacro_ = -1;
         app.switchTab(sensorTab);
 
+        for (int i = 0; i < 6; ++i) {
+            SendMessageW(app.pollSeg_[i], BM_CLICK, 0, 0);
+            if (app.draft_.pollingIndex != i || app.busy_) return 164;
+        }
+        app.resetDraft();
         const HWND dpiEdit = app.stages_[0].edit;
         MSG enter{};
         enter.hwnd = dpiEdit;
@@ -4914,6 +5353,12 @@ int App::selfTest(HINSTANCE instance) {
         if (!app.pending_ || !app.foregroundBusy()) return 50;
         app.finish();
         app.finish();
+        for (const int index : {5, 3}) {
+            app.command(rateTrayId + index, BN_CLICKED, nullptr);
+            app.finish();
+            if (app.settings_.pollingIndex != index || app.draft_.pollingIndex != index ||
+                app.draft_.dpi[0] != 400) return 114;
+        }
         if (app.settings_.debounceMs != 12 || app.draft_.debounceMs != 12 ||
             app.draft_.dpi[0] != 400 || app.foregroundBusy()) return 51;
         SendMessageW(app.cancelButton_, BM_CLICK, 0, 0);
@@ -5008,13 +5453,94 @@ int App::selfTest(HINSTANCE instance) {
         if (image.hbmColor) DeleteObject(image.hbmColor);
         if (image.hbmMask) DeleteObject(image.hbmMask);
         if (!gotBitmap || bitmap.bmWidth != 20) return 57;
+        if (!app.opens_ || !app.counted_) return 115;
+        const DWORD beforeMinimize = app.opens_;
+        ShowWindow(app.window_, SW_SHOWMINNOACTIVE);
+        if (app.counted_) return 116;
+        ShowWindow(app.window_, SW_SHOWNOACTIVATE);
+        if (!app.counted_ || app.opens_ != beforeMinimize + 1) return 117;
+        if (app.minimizeToTray_ || app.autoStart_ || !app.checkUpdates_ || IsWindowEnabled(app.lowBattery_))
+            return 102;
+        SendMessageW(app.autostart_, BM_CLICK, 0, 0);
+        if (!app.autoStart_ || !app.minimizeToTray_ || !IsWindowEnabled(app.lowBattery_)) return 103;
+        SendMessageW(app.lowBattery_, BM_CLICK, 0, 0);
+        SendMessageW(app.minimize_, BM_CLICK, 0, 0);
+        if (app.autoStart_ || app.minimizeToTray_ || !app.lowAlert_ || IsWindowEnabled(app.lowBattery_))
+            return 104;
+        if (shouldNotify(-1, false) || !shouldNotify(0, false) || !shouldNotify(14, false) ||
+            shouldNotify(15, false) || shouldNotify(14, true)) return 105;
+        app.warned_ = true;
+        app.percent_ = 20;
+        app.updateBatteryAlert();
+        if (!app.warned_) return 106;
+        app.percent_ = 21;
+        app.updateBatteryAlert();
+        if (app.warned_) return 107;
+
+        const int initialViewport = app.pages_[app.selected_].viewportHeight;
+        app.opens_ = 0;
+        for (DWORD i = 1; i <= 5; ++i) {
+            ShowWindow(app.window_, SW_HIDE);
+            ShowWindow(app.window_, SW_SHOWNA);
+            ShowWindow(app.window_, SW_SHOWNA);
+            if (app.opens_ != i || !!IsWindowVisible(app.star_) != (i == 5)) return 108;
+        }
+        RECT brandRect{};
+        GetWindowRect(app.github_, &brandRect);
+        MapWindowPoints(nullptr, app.window_, reinterpret_cast<POINT*>(&brandRect), 2);
+        for (const int offset : {-8, 8}) {
+            POINT pt{app.scale(60), (app.footerRect_.top + app.footerRect_.bottom) / 2 + app.scale(offset)};
+            if (!PtInRect(&brandRect, pt) || ChildWindowFromPointEx(app.window_, pt, CWP_SKIPINVISIBLE) != app.github_)
+                return 122;
+        }
+        const auto* brandMotion = app.findWidgetMotion(app.github_);
+        SendMessageW(app.github_, WM_MOUSEMOVE, 0, MAKELPARAM(12, 12));
+        if (!brandMotion || brandMotion->hover.target != 1.0f) return 123;
+        SendMessageW(app.github_, WM_MOUSELEAVE, 0, 0);
+        if (brandMotion->hover.target != 0.0f) return 124;
+        RECT starRect{}, menuRect{};
+        GetWindowRect(app.star_, &starRect);
+        GetWindowRect(app.starMenu_, &menuRect);
+        MapWindowPoints(nullptr, app.window_, reinterpret_cast<POINT*>(&starRect), 2);
+        MapWindowPoints(nullptr, app.window_, reinterpret_cast<POINT*>(&menuRect), 2);
+        if (!IsWindowVisible(app.starMenu_) || starRect.right > menuRect.left ||
+            menuRect.right > app.footerRect_.left || starRect.bottom > app.footerRect_.top ||
+            app.pages_[app.selected_].viewportHeight != initialViewport) return 121;
+        if (!guide::selfTest(app.window_) || !IsWindowEnabled(app.window_) || app.starDone_) return 128;
+        if (IsWindowVisible(app.upgrade_) || IsWindowVisible(app.defer_)) return 118;
+        const updates::Release newer{L"v1.2.0", L""};
+        app.receiveRelease(newer);
+        if (IsWindowVisible(app.star_) || !IsWindowVisible(app.upgrade_) ||
+            !IsWindowVisible(app.defer_)) return 109;
+        RECT updateRect{};
+        GetWindowRect(app.upgrade_, &updateRect);
+        MapWindowPoints(nullptr, app.window_, reinterpret_cast<POINT*>(&updateRect), 2);
+        if (updateRect.left != app.footerRect_.left + app.scale(20) ||
+            updateRect.top < app.footerRect_.top || updateRect.bottom > app.footerRect_.bottom) return 119;
+        SendMessageW(app.defer_, BM_CLICK, 0, 0);
+        app.receiveRelease(newer);
+        if (app.dismissed_ != newer.tag || !IsWindowVisible(app.upgrade_) ||
+            !IsWindowVisible(app.star_) || IsWindowVisible(app.defer_)) return 110;
+        app.starChoice(false);
+        if (app.opens_ || app.starDone_ || IsWindowVisible(app.star_) || IsWindowVisible(app.starMenu_)) return 111;
+        app.opens_ = 4;
+        app.trackOpening(false);
+        app.trackOpening(true);
+        app.starChoice(true);
+        app.trackOpening(false);
+        app.trackOpening(true);
+        if (!app.starDone_ || app.opens_ != 5 || IsWindowVisible(app.star_)) return 112;
+        app.receiveRelease({L"v1.3.0", L""});
+        if (!IsWindowVisible(app.upgrade_) || !IsWindowVisible(app.defer_)) return 113;
+        app.release_ = {};
+        app.layout();
+        if (IsWindowVisible(app.upgrade_) || IsWindowVisible(app.defer_)) return 120;
         if (app.taskbarCreated_) app.message(app.taskbarCreated_, 0, 0);
         if (app.trayAdded_ || existingWindow() == app.window_) return 58;
         app.enterSetupMode();
-        if (!app.setupMode_ || app.pollInterval_ ||
-            IsWindowVisible(app.cancelButton_) || IsWindowVisible(app.applyButton_) ||
+        if (!app.setupMode_ || app.pollInterval_ || Button_GetCheck(app.setupAutoStart_) != BST_UNCHECKED ||
+            IsWindowVisible(app.github_) || IsWindowVisible(app.cancelButton_) || IsWindowVisible(app.applyButton_) ||
             GetNextDlgTabItem(app.setupPage_, app.setupBrowse_, FALSE) != app.setupAutoStart_) return 58;
-        Button_SetCheck(app.setupAutoStart_, BST_UNCHECKED);
         app.command(setupSkipId, BN_CLICKED, app.setupSkip_);
         app.finish();
         if (app.setupMode_ || app.autoStart_ || !app.loaded_) return 58;
@@ -5067,10 +5593,20 @@ int App::selfTest(HINSTANCE instance) {
         if (!app.tooltip_ || SendMessageW(app.tooltip_, WM_NCHITTEST, 0, 0) != HTTRANSPARENT ||
             SendMessageW(app.tooltip_, WM_MOUSEACTIVATE, reinterpret_cast<WPARAM>(app.window_),
                          MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) != MA_NOACTIVATE) return 89;
+        app.resetDraft();
+        app.draft_.debounceMs = app.settings_.debounceMs == 1 ? 2 : 1;
+        app.start(Job{Operation::battery});
+        app.command(applyChangesId, BN_CLICKED, app.applyButton_);
+        if (!app.pending_) return 156;
+        app.message(WM_CLOSE, 0, 0);
+        app.finish();
+        if (!app.busy_ || !app.exitPending_ || app.job_.operation != Operation::applyBatch) return 157;
+        app.finish();
+        if (IsWindow(app.window_) || !app.job_.successful || app.hasPendingChanges()) return 158;
         return 0;
     }();
     if (app.worker_) app.finish();
-    DestroyWindow(app.window_);
+    if (IsWindow(app.window_)) DestroyWindow(app.window_);
     return result;
 }
 
@@ -5079,9 +5615,14 @@ int App::selfTest(HINSTANCE instance) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) {
     const install::LaunchArgs args = install::parseCommandLine(commandLine);
     if (args.selfTest) {
+#ifndef ARDOR_FULL_TESTS
+        return App::smokeTest(instance);
+#else
+        if (!updates::selfTest()) return 101;
         if (const int installResult = install::selfTest()) return installResult;
         if (const int protocolResult = mouse::selfTest()) return protocolResult;
         return App::selfTest(instance);
+#endif
     }
     if (args.checkHid) {
         mouse::Device device(false, true);
@@ -5116,7 +5657,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         for (;;) {
             state = lock.acquire();
             if (state != WAIT_TIMEOUT) break;
-            if (activateExisting(args.forceSetup)) return 0;
+            if (args.minimized || activateExisting(args.forceSetup)) return 0;
             if (GetTickCount64() >= deadline) {
                 MessageBoxW(nullptr, L"Драйвер уже запущен.", L"Ardor Phantom Pro Nordic",
                             MB_OK | MB_ICONINFORMATION);
@@ -5126,7 +5667,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         }
         if (state != WAIT_OBJECT_0) return 6;
         // Builds predating the mutex can still be running under the same window class.
-        if (activateExisting(args.forceSetup)) return 0;
+        if (args.minimized ? existingWindow() != nullptr : activateExisting(args.forceSetup)) return 0;
         if (!update.target.empty()) {
             const auto result = install::updateInstalledExecutable(update.target);
             if (result.ok) return 0;

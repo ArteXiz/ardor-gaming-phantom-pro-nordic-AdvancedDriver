@@ -1,6 +1,8 @@
 #pragma once
 
-#define ARDOR_BUILD_NUMBER 36
+#define ARDOR_BUILD_NUMBER 42
+#define ARDOR_VERSION "1.1.0"
+#define ARDOR_TAG L"v" ARDOR_WIDEN(ARDOR_VERSION)
 #define ARDOR_STRINGIFY_IMPL(value) #value
 #define ARDOR_STRINGIFY(value) ARDOR_STRINGIFY_IMPL(value)
 #define ARDOR_WIDEN_IMPL(value) L##value

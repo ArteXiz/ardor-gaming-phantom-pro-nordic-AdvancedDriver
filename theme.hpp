@@ -16,7 +16,7 @@ private:
 
 class DoubleBuffer {
 public:
-    DoubleBuffer(HDC target, const RECT& bounds);
+    DoubleBuffer(HDC target, const RECT& bounds, bool temporary = false);
     ~DoubleBuffer();
     DoubleBuffer(const DoubleBuffer&) = delete;
     DoubleBuffer& operator=(const DoubleBuffer&) = delete;
@@ -90,6 +90,7 @@ void fillCircleA(HDC dc, float cx, float cy, float radius, ColorA fill,
                  ColorA border = {0, 0, 0, 0}, float borderWidth = 0.0f);
 void drawDividerA(HDC dc, int left, int right, int y, ColorA color);
 void drawIconResA(HDC dc, int resId, const RECT& rect, float sizePx, ColorA tint, float angleDeg = 0.0f);
+bool drawImageRegionA(HDC dc, int resId, RECT source, RECT destination);
 void fillCapsuleA(HDC dc, float left, float top, float width, float height, ColorA fill);
 void drawProgressRingA(HDC dc, float cx, float cy, float radius, float thickness,
                        float startDeg, float sweepDeg, ColorA trackColor, ColorA arcColor);

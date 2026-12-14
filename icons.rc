@@ -1,4 +1,6 @@
-#include <winver.h>
+#include <winres.h>
+#include "guide.h"
+#pragma code_page(65001)
 #include "build_number.h"
 
 1 ICON "icons/app.ico"
@@ -9,7 +11,6 @@
 5 RCDATA "icons/polling.png"
 6 RCDATA "icons/lod.png"
 7 RCDATA "icons/motion_sync.png"
-8 RCDATA "icons/angle_snap.png"
 9 RCDATA "icons/ripple.png"
 10 RCDATA "icons/sensor_mode.png"
 11 RCDATA "icons/debounce.png"
@@ -32,6 +33,20 @@
 28 RCDATA "icons/reset.png"
 29 RCDATA "icons/app_logo.png"
 
+IMG_REPOSITORY RCDATA "guide/repository.png"
+IMG_PENDING RCDATA "guide/pending.png"
+IMG_STARRED RCDATA "guide/starred.png"
+
+IDD_STAR_GUIDE DIALOGEX 0, 0, 560, 340
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+CAPTION "Поддержать проект"
+FONT 9, "Segoe UI"
+BEGIN
+    CONTROL "Открыть GitHub", ID_GUIDE_OPEN, "Button", BS_OWNERDRAW | WS_TABSTOP, 0, 0, 90, 22
+    CONTROL "Позже", ID_GUIDE_LATER, "Button", BS_OWNERDRAW | WS_TABSTOP, 0, 0, 60, 22
+    CONTROL "Готово", ID_GUIDE_DONE, "Button", BS_OWNERDRAW | WS_TABSTOP, 0, 0, 60, 22
+END
+
 1 VERSIONINFO
  FILEVERSION 0,0,0,ARDOR_BUILD_NUMBER
  PRODUCTVERSION 0,0,0,ARDOR_BUILD_NUMBER
@@ -49,7 +64,7 @@ BEGIN
             VALUE "InternalName", "ArdorPhantomPro"
             VALUE "FileVersion", ARDOR_BUILD_LABEL
             VALUE "ProductName", "Ardor Phantom Pro Nordic"
-            VALUE "ProductVersion", ARDOR_BUILD_LABEL
+            VALUE "ProductVersion", ARDOR_VERSION
         END
     END
     BLOCK "VarFileInfo"
